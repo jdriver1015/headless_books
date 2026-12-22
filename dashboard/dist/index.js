@@ -1,11 +1,10 @@
 /* headless_books — modern accounting dashboard.
  * Plain JS, no build step. Renders against /api/plugins/headless_books/.
  * Layout: header + sidebar + main. Routes: dashboard, banking, statements, statement, sales, purchases, reports.
- * Theme: --foreground, --muted-foreground, --accent, --border, --card from the host. */
+ * Theme: self-contained tokens on .hb-root (see the style block). */
 (function () {
   'use strict';
   var API = '/api/plugins/headless_books';
-  var PHASE6_TOKEN_PLACEHOLDER = 'PHASE6_APPROVER_TOKEN (vault)';
   var root = null;  // the element we render into; null while the tab is not shown
   var SDK = window.__HERMES_PLUGIN_SDK__;
   var PLUGINS = window.__HERMES_PLUGINS__;
@@ -51,7 +50,7 @@
   }
   function api(path) {
     var url = API + path;
-    if (state.entity && url.indexOf('entity=') === -1 && url.indexOf('bank_account_id=') === -1) {
+    if (state.entity && url.indexOf('entity=') === -1) {
       url += (url.indexOf('?')>=0 ? '&' : '?') + 'entity=' + state.entity;
     }
     return request(url).then(function (r) {
@@ -75,78 +74,142 @@
   // ---- style ---------------------------------------------------------------
   var st = el('style');
   st.textContent = [
-    '.hb-shell{display:grid;grid-template-columns:200px 1fr;grid-template-rows:48px 1fr;height:100%;min-height:80vh;font:13px/1.4 system-ui,var(--foreground);color:var(--foreground);background:var(--background)}',
-    '.hb-header{grid-column:1/3;display:flex;align-items:center;gap:12px;padding:0 16px;border-bottom:1px solid var(--border);background:var(--card)}',
-    '.hb-header h1{margin:0;font-size:14px;font-weight:600}',
-    '.hb-header .hb-spacer{flex:1}',
-    '.hb-header select,.hb-header input{background:var(--background);color:var(--foreground);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:12px}',
-    '.hb-side{background:var(--card);border-right:1px solid var(--border);padding:8px 0;overflow:auto}',
-    '.hb-side a{display:block;padding:8px 16px;color:var(--muted-foreground);cursor:pointer;text-decoration:none;border-left:3px solid transparent;font-size:13px}',
-    '.hb-side a:hover{background:var(--background);color:var(--foreground)}',
-    '.hb-side a.active{background:var(--background);color:var(--foreground);border-left-color:var(--accent);font-weight:600}',
-    '.hb-main{padding:24px;overflow:auto;background:var(--background)}',
-    '.hb-card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:16px;margin-bottom:16px}',
-    '.hb-card h3{margin:0 0 8px 0;font-size:12px;font-weight:600;color:var(--muted-foreground);text-transform:uppercase;letter-spacing:.5px}',
-    '.hb-kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin-bottom:16px}',
-    '.hb-kpi{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:14px 16px}',
-    '.hb-kpi .k{font-size:11px;color:var(--muted-foreground);text-transform:uppercase;letter-spacing:.5px}',
-    '.hb-kpi .v{font-size:20px;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums}',
-    '.hb-table{width:100%;border-collapse:collapse;font-size:12px}',
-    '.hb-table th{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);color:var(--muted-foreground);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px}',
-    '.hb-table td{padding:8px 10px;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums}',
-    '.hb-table tr:hover td{background:var(--background)}',
-    '.hb-table td.r{text-align:right}',
-    '.hb-btn{display:inline-block;background:var(--accent);color:var(--card);border:none;border-radius:5px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none;margin:2px}',
-    '.hb-btn:disabled{opacity:.5;cursor:not-allowed}',
-    '.hb-btn.secondary{background:var(--background);color:var(--foreground);border:1px solid var(--border)}',
-    '.hb-btn.danger{background:#c44;color:#fff}',
-    '.hb-input{background:var(--background);color:var(--foreground);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:12px;font-family:inherit;margin:2px}',
-    '.hb-input:focus{outline:2px solid var(--accent);outline-offset:-1px}',
-    '.hb-banner{position:fixed;top:60px;right:16px;padding:10px 16px;border-radius:6px;font-size:13px;z-index:1000;box-shadow:0 4px 12px rgba(0,0,0,.15);max-width:400px}',
-    '.hb-banner.hb-error{background:#fee;color:#c44;border:1px solid #c44}',
-    '.hb-banner.hb-ok{background:#efe;color:#282;border:1px solid #282}',
-    '.hb-empty{text-align:center;padding:40px;color:var(--muted-foreground);font-size:13px}',
-    '.hb-pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;background:var(--background);border:1px solid var(--border)}',
-    '.hb-pill.ok{background:#efe;color:#282;border-color:#282}',
-    '.hb-pill.warn{background:#fef3cd;color:#856404;border-color:#856404}',
-    '.hb-pill.err{background:#fee;color:#c44;border-color:#c44}',
-    '.hb-preview{border:2px solid var(--accent);background:var(--card);padding:16px;border-radius:8px;margin-top:16px}',
-    '.hb-preview h4{margin:0 0 8px 0;color:var(--accent);font-size:12px;text-transform:uppercase;letter-spacing:.5px}',
-    '.hb-account-card{cursor:pointer;transition:transform .1s,box-shadow .1s}',
-    '.hb-account-card:hover{transform:translateY(-1px);box-shadow:0 4px 12px rgba(0,0,0,.08)}',
-    '.hb-muted{color:var(--muted-foreground);font-size:11px}',
-    '.hb-back{display:inline-block;color:var(--accent);cursor:pointer;font-size:12px;margin-bottom:12px;text-decoration:none}',
-    '.hb-form-row{margin:6px 0}',
-    '.hb-tabs-inline{display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap}',
+    '.hb-root{--ink:#111827;--muted:#5b6472;--line:#e8eaef;--edge:#d5d9e2;--bg:#f7f8fa;--card:#fff;--accent:#4f46e5;--soft:#eef2ff;--good:#067647;--goodbg:#e7f6ee;--bad:#b42318;--badbg:#fdecea;font:14px/1.45 Inter,system-ui,"Segoe UI",sans-serif;color:var(--ink);text-align:left;text-transform:none;letter-spacing:normal}',
+    '.hb-root *{box-sizing:border-box}',
+    '.hb-shell{display:flex;flex-wrap:wrap;min-height:80vh;background:var(--bg)}',
+    '.hb-side{flex:0 0 220px;background:var(--card);border-right:1px solid var(--line);padding:20px 12px;display:flex;flex-direction:column;gap:2px}',
+    '.hb-brand{display:flex;align-items:center;gap:10px;margin:0 8px 22px;font-weight:600}',
+    '.hb-mark{width:30px;height:30px;border-radius:8px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px}',
+    '.hb-side a{display:flex;align-items:center;min-height:40px;padding:0 12px;border-radius:8px;color:var(--muted);font-weight:500;text-decoration:none;cursor:pointer}',
+    '.hb-side a:hover{background:var(--bg);color:var(--ink)}',
+    '.hb-side a.active{background:var(--soft);color:var(--accent);font-weight:600}',
+    '.hb-company{display:block;margin:0 8px 16px;font-size:12px;font-weight:600;color:var(--muted)}',
+    '.hb-company select{width:100%;margin:4px 0 0}',
+    '.hb-main{flex:999 1 560px;min-width:0;padding:28px 32px}',
+    '.hb-main h2{margin:0 0 4px;font-size:24px;font-weight:600;letter-spacing:-.01em;color:var(--ink)}',
+    '.hb-main h2 ~ .hb-muted{margin-bottom:20px}',
+    '.hb-card,.hb-kpi,.hb-preview{background:var(--card);border:1px solid var(--line);border-radius:12px}',
+    '.hb-card{padding:18px 20px;margin-bottom:16px;overflow-x:auto}',
+    '.hb-card h3,.hb-preview h4{margin:0 0 10px;font-size:15px;font-weight:600;color:var(--ink)}',
+    '.hb-kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-bottom:16px}',
+    '.hb-kpi{padding:20px 22px}',
+    '.hb-kpi .k{font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}',
+    '.hb-kpi .v{font-size:30px;font-weight:600;margin-top:8px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}',
+    '.hb-columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px;align-items:start}',
+    '.hb-table{width:100%;border-collapse:collapse;font-size:13px}',
+    '.hb-table th{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);color:var(--muted);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em}',
+    '.hb-table td{padding:12px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}',
+    '.hb-table tr:last-child td{border-bottom:0}',
+    '.hb-table tr:hover td{background:var(--bg)}',
+    '.hb-table th.r,.hb-table td.r{text-align:right;white-space:nowrap}',
+    '.hb-lines th,.hb-lines td{padding-left:6px;padding-right:6px}',
+    '.hb-lines td:first-child{white-space:nowrap}',
+    '.hb-lines .hb-input{width:100%;min-width:100px}',
+    '.hb-card:empty{display:none}',
+    '.hb-btn{display:inline-flex;align-items:center;min-height:40px;padding:0 16px;margin:4px 8px 4px 0;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-family:inherit;font-weight:600;font-size:13px;cursor:pointer;text-decoration:none}',
+    '.hb-btn:hover{filter:brightness(1.08)}',
+    '.hb-btn:disabled{opacity:.45;cursor:not-allowed}',
+    '.hb-btn.secondary{background:var(--card);color:var(--ink);border-color:var(--edge)}',
+    '.hb-input{min-height:40px;max-width:100%;padding:0 12px;margin:2px 4px 2px 0;border-radius:8px;border:1px solid var(--edge);background:var(--card);color:var(--ink);font-family:inherit;font-size:13px}',
+    'textarea.hb-input{display:block;width:100%;margin:2px 0;padding:10px 12px;min-height:88px}',
+    '.hb-input:focus,.hb-btn:focus-visible,.hb-side a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}',
+    '.hb-form-row{margin:10px 0 4px;font-size:12px;font-weight:600;color:var(--muted)}',
+    '.hb-banner{position:fixed;top:20px;right:20px;padding:12px 16px;border-radius:8px;font-size:13px;z-index:1100;max-width:420px;box-shadow:0 8px 24px rgba(17,24,39,.15)}',
+    '.hb-banner.hb-error{background:var(--badbg);color:var(--bad)}',
+    '.hb-banner.hb-ok{background:var(--goodbg);color:var(--good)}',
+    '.hb-empty{text-align:center;padding:36px;color:var(--muted);font-size:13px}',
+    '.hb-pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:600;background:var(--line);color:var(--ink);white-space:nowrap}',
+    '.hb-pill.ok{background:var(--goodbg);color:var(--good)}.hb-pill.err{background:var(--badbg);color:var(--bad)}.hb-pill.warn{background:var(--soft);color:var(--accent)}',
+    '.hb-preview{padding:20px;margin-top:16px;border-color:var(--accent)}',
+    '.hb-account-card{cursor:pointer}.hb-account-card:hover{border-color:var(--accent)}',
+    '.hb-muted{color:var(--muted);font-size:12px}',
+    '.hb-back{display:inline-block;color:var(--accent);cursor:pointer;font-size:13px;font-weight:600;margin-bottom:12px}',
+    '.hb-tabs-inline{display:flex;flex-wrap:wrap;margin-bottom:12px}',
+    '.hb-steps{display:flex;flex-wrap:wrap;gap:24px;font-weight:600;font-size:13px}',
+    '.hb-steps span{display:flex;align-items:center;gap:8px}',
+    '.hb-steps b{width:24px;height:24px;border-radius:50%;background:var(--line);display:inline-flex;align-items:center;justify-content:center;font-size:12px}',
+    '.hb-steps .on b{background:var(--accent);color:#fff}',
+    '.hb-scrim{position:fixed;inset:0;background:rgba(17,24,39,.4);z-index:1000;display:flex;justify-content:flex-end}',
+    '.hb-drawer{width:520px;max-width:100%;height:100%;overflow:auto;background:var(--card);padding:28px;display:flex;flex-direction:column;gap:14px}',
+    '.hb-drawer h2{margin:0;font-size:22px}',
+    '.hb-drawer label{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600}',
+    '.hb-drawer .hb-input{width:100%;margin:0}',
+    '.hb-alert{background:var(--soft);border-radius:8px;padding:12px 14px;font-size:13px}',
+    '.hb-phrase{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:var(--bg);border-radius:6px;padding:8px 10px;user-select:all}',
+    '.hb-actions{margin-top:auto;display:flex;justify-content:flex-end}',
   ].join('\n');
+
+  // ---- approval panel -------------------------------------------------------
+  // One place to approve any write: approver, typed confirm phrase, token.
+  function approve(o) {
+    var scrim = el('div', 'hb-scrim');
+    var box = el('div', 'hb-drawer'); box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true'); box.setAttribute('aria-label', o.title);
+    function close() { scrim.remove(); }
+    box.appendChild(el('h2', null, o.title));
+    if (o.reasons && o.reasons.length) {
+      var al = el('div', 'hb-alert'); al.appendChild(el('b', null, 'Approver token required'));
+      o.reasons.forEach(function (r) { al.appendChild(el('div', null, r)); });
+      box.appendChild(al);
+    }
+    if (o.content) box.appendChild(o.content);
+    function field(label, type) {
+      var l = el('label', null, label); var i = el('input', 'hb-input'); i.type = type || 'text'; i.autocomplete = 'off';
+      l.appendChild(i); box.appendChild(l); return i;
+    }
+    var approver = field('Approver (not the preparer)');
+    box.appendChild(el('div', 'hb-muted', 'Type this to confirm:'));
+    box.appendChild(el('div', 'hb-phrase', o.phrase));
+    var phrase = field('Confirmation');
+    var token = field('Approver token (if required)', 'password');
+    var err = el('div', 'hb-banner-inline'); err.setAttribute('role', 'alert'); err.style.color = 'var(--bad)'; box.appendChild(err);
+    var bar = el('div', 'hb-actions');
+    var cancel = el('button', 'hb-btn secondary', 'Cancel'); cancel.onclick = close;
+    var go = el('button', 'hb-btn', o.action || 'Post'); go.disabled = true;
+    function check() { go.disabled = !(approver.value.trim() && phrase.value === o.phrase); }
+    approver.oninput = check; phrase.oninput = check;
+    go.onclick = function () {
+      go.disabled = true; err.textContent = '';
+      o.submit(approver.value.trim(), phrase.value, token.value).then(function (r) {
+        return r.json().then(function (j) {
+          if (r.status >= 400) { err.textContent = typeof j.detail === 'string' ? j.detail : JSON.stringify(j); check(); return; }
+          close(); o.done(j);
+        });
+      }).catch(function (e) { err.textContent = e.message; check(); });
+    };
+    bar.appendChild(cancel); bar.appendChild(go); box.appendChild(bar);
+    scrim.appendChild(box); root.appendChild(scrim); approver.focus();
+  }
+  function lineTable(head, rows) {
+    var t = el('table', 'hb-table');
+    var h = el('tr'); head.forEach(function (c, i) { h.appendChild(el('th', i ? 'r' : '', c)); }); t.appendChild(h);
+    rows.forEach(function (row) { var tr = el('tr'); row.forEach(function (c, i) { tr.appendChild(el('td', i ? 'r' : '', c)); }); t.appendChild(tr); });
+    return t;
+  }
 
   // ---- shell ----------------------------------------------------------------
   function shell() {
     var wrap = el('div', 'hb-shell');
-    var header = el('div', 'hb-header');
-    header.appendChild(el('h1', null, 'Headless Books'));
-    var sp = el('div', 'hb-spacer'); header.appendChild(sp);
-    header.appendChild(el('label', 'hb-muted', 'Company: '));
+    var side = el('nav', 'hb-side'); side.setAttribute('aria-label', 'Books');
+    var brand = el('div', 'hb-brand'); brand.appendChild(el('span', 'hb-mark', 'HB')); brand.appendChild(el('span', null, 'Headless Books'));
+    side.appendChild(brand);
+    var co = el('label', 'hb-company', 'Company');
     var sel = el('select', 'hb-input');
     state.entityList.forEach(function (e) {
-      var o = el('option'); o.value = e.short_name; o.textContent = e.short_name + ' — ' + e.legal_name;
+      var o = el('option'); o.value = e.short_name; o.textContent = e.legal_name || e.short_name;
       if (e.short_name === state.entity) o.selected = true;
       sel.appendChild(o);
     });
-    sel.onchange = function () { state.entity = sel.value; render(); };
-    header.appendChild(sel);
-    wrap.appendChild(header);
-
-    var side = el('div', 'hb-side');
+    sel.onchange = function () { state.entity = sel.value; state.route = 'dashboard'; state.catMap = {}; render(); };
+    co.appendChild(sel); side.appendChild(co);
+    var section = state.route === 'statements' || state.route === 'statement' ? 'banking' : state.route;
     [['dashboard','Dashboard'],['banking','Banking'],['sales','Sales'],['purchases','Purchases'],['reports','Reports']].forEach(function (r) {
-      var a = el('a', state.route === r[0] ? 'active' : '', r[1]);
+      var a = el('a', section === r[0] ? 'active' : '', r[1]);
       a.href = '#/' + r[0];
       a.onclick = function (e) { e.preventDefault(); state.route = r[0]; state.subRoute = null; render(); };
       side.appendChild(a);
     });
     wrap.appendChild(side);
-
-    var main = el('div', 'hb-main'); main.id = 'hb-main';
+    var main = el('main', 'hb-main'); main.id = 'hb-main';
     wrap.appendChild(main);
     root.appendChild(wrap);
     return main;
@@ -159,7 +222,7 @@
     api('/dashboard').then(function (d) {
       main.innerHTML = '';
       main.appendChild(el('h2', null, (d.entity.legal_name || d.entity.short_name)));
-      main.appendChild(el('div', 'hb-muted', 'As of ' + d.as_of + ' · Cash on hand across all bank accounts'));
+      main.appendChild(el('div', 'hb-muted', 'As of ' + d.as_of));
 
       var kpi = el('div', 'hb-kpi-row');
       kpi.appendChild(kpiCard('Cash on hand', d.cash_on_hand));
@@ -167,7 +230,7 @@
       kpi.appendChild(kpiCard('Bank accounts', String(d.bank_accounts.length)));
       main.appendChild(kpi);
 
-      var grid = el('div');
+      var grid = el('div', 'hb-columns');
       var banksCard = el('div', 'hb-card');
       banksCard.appendChild(el('h3', null, 'Bank accounts'));
       var bt = el('table', 'hb-table');
@@ -236,7 +299,7 @@
       main.innerHTML = '';
       state.bankAccounts = d.bank_accounts;
       main.appendChild(el('h2', null, 'Banking'));
-      main.appendChild(el('div', 'hb-muted', 'Bank accounts for ' + state.entity));
+      main.appendChild(el('div', 'hb-muted', 'Import statements, categorize lines and reconcile.'));
       if (!d.bank_accounts.length) { main.appendChild(el('div', 'hb-empty', 'No bank accounts for this entity.')); return; }
       var grid = el('div', 'hb-kpi-row');
       d.bank_accounts.forEach(function (ba) {
@@ -295,30 +358,15 @@
   }
 
   function showImportPreview(p) {
-    var m = document.getElementById('hb-main'); if (!m) return;
-    var wrap = el('div', 'hb-preview');
-    wrap.appendChild(el('h4', null, 'Import preview'));
-    wrap.appendChild(el('div', null, 'Lines: ' + p.line_count + '  ·  Movement: ' + money(p.movement_cents) + '  ·  Residual: ' + p.residual_cents + ' cents'));
     if (p.residual_cents !== 0) {
-      wrap.appendChild(el('div', 'hb-muted', '⚠ Residual must be 0 to import. Adjust opening/closing cents.'));
-    } else {
-      var ta = el('textarea', 'hb-input'); ta.placeholder=PHASE6_TOKEN_PLACEHOLDER; ta.value='';
-      var btn = el('button', 'hb-btn', 'Post import');
-      var cancel = el('button', 'hb-btn secondary', 'Cancel');
-      cancel.onclick = function () { wrap.remove(); };
-      btn.onclick = function () {
-        var approver = prompt('Approver (must differ from "console"):'); if (!approver) return;
-        var token = ta.value;
-        request(API + '/statements/import-post', gate(p.preview_id, 'I approve importing ' + p.line_count + ' lines; residual=0 cents.', approver, token))
-          .then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
-          .then(function (out){ if (out.s>=400) showError(JSON.stringify(out.j)); else { showOk('Imported.'); wrap.remove(); render(); }})
-          .catch(function (e){ showError(e.message); });
-      };
-      wrap.appendChild(el('div', null, 'Approver token (if any line ≥ $10k): '));
-      wrap.appendChild(ta);
-      wrap.appendChild(btn); wrap.appendChild(cancel);
+      showError('Out of balance by ' + money(p.residual_cents) + '. Check the opening and closing balances.');
+      return;
     }
-    m.appendChild(wrap);
+    approve({ title: 'Import ' + p.line_count + ' bank lines', action: 'Import',
+      phrase: 'I approve importing ' + p.line_count + ' lines; residual=0 cents.',
+      content: el('div', 'hb-muted', 'Net movement ' + money(p.movement_cents) + '. The statement ties out.'),
+      submit: function (who, phrase, token) { return request(API + '/statements/import-post', gate(p.preview_id, phrase, who, token)); },
+      done: function () { showOk('Imported.'); render(); } });
   }
 
   function renderStatements(main) {
@@ -351,8 +399,8 @@
         tr.onclick = function () { state.statementId = s.id; state.route = 'statement'; render(); };
         t.appendChild(tr);
       });
-      main.appendChild(t);
-    });
+      var card = el('div', 'hb-card'); card.appendChild(t); main.appendChild(card);
+    }).catch(function (e) { showError('Could not load statements: ' + e.message); });
   }
 
   function renderStatement(main) {
@@ -361,9 +409,9 @@
     back.onclick = function () { state.route = 'statements'; render(); };
     main.appendChild(back);
     main.appendChild(el('div', 'hb-muted', 'Loading…'));
-    var accounts = [];
-    api('/accounts').then(function (ad) { accounts = ad.accounts; });
-    api('/statements/' + state.statementId + '/lines').then(function (d) {
+    Promise.all([api('/statements/' + state.statementId + '/lines'), api('/accounts')]).then(function (rs) {
+      var d = rs[0], accounts = rs[1].accounts;
+      state.catMap = {};
       main.innerHTML = '';
       var back2 = el('a', 'hb-back', '← Back to Statements');
       back2.onclick = function () { state.route = 'statements'; render(); };
@@ -376,40 +424,44 @@
       head.appendChild(el('div', null, 'Opening ' + money(s.opening_cents) + '  ·  Closing ' + money(s.closing_cents)));
       head.appendChild(el('div', null, 'Imported ' + s.imported_at));
       main.appendChild(head);
+      var steps = el('div', 'hb-card hb-steps');
+      ['Import','Categorize','Approve and post','Reconcile'].forEach(function (n, i) {
+        var sp = el('span', i === 1 ? 'on' : ''); sp.appendChild(el('b', null, String(i + 1))); sp.appendChild(document.createTextNode(n)); steps.appendChild(sp);
+      });
+      main.appendChild(steps);
 
       var catCard = el('div', 'hb-card');
       catCard.appendChild(el('h3', null, 'Categorize lines'));
-      catCard.appendChild(el('div', 'hb-muted', 'Pick account + side. Then Preview → Post.'));
-      var t = el('table', 'hb-table');
-      t.innerHTML = '<tr><th>Date</th><th>Description</th><th class="r">Amount</th><th>Account</th><th>Side</th><th>Memo</th></tr>';
+      catCard.appendChild(el('div', 'hb-muted', 'Choose an account for each line. Debit or credit follows the bank amount.'));
+      var ready = el('b', null, '');
+      function count() { ready.textContent = Object.keys(state.catMap).filter(function (k) { return state.catMap[k].account_id; }).length + ' of ' + d.lines.length + ' lines ready'; }
+      var t = el('table', 'hb-table hb-lines');
+      t.innerHTML = '<tr><th>Date</th><th>Description</th><th class="r">Amount</th><th>Account</th><th>Memo</th><th>Status</th></tr>';
       d.lines.forEach(function (ln) {
         var tr = el('tr');
         tr.appendChild(el('td', null, ln.tx_date));
         tr.appendChild(el('td', null, ln.description));
         tr.appendChild(el('td', 'r', money(ln.amount_cents)));
-        var accSel = el('select', 'hb-input');
-        var blank = el('option'); blank.value=''; blank.textContent='— pick —'; accSel.appendChild(blank);
+        var accSel = el('select', 'hb-input'); accSel.setAttribute('aria-label', 'Account for ' + ln.description);
+        var blank = el('option'); blank.value=''; blank.textContent='Choose account'; accSel.appendChild(blank);
         accounts.forEach(function (a) {
           var o = el('option'); o.value = a.account_id; o.textContent = a.name + ' (' + a.type + ')';
           accSel.appendChild(o);
         });
-        var sideSel = el('select', 'hb-input');
-        [['debit','debit (use)'],['credit','credit (source)']].forEach(function (s) {
-          var o = el('option'); o.value=s[0]; o.textContent=s[1]; sideSel.appendChild(o);
-        });
-        if (ln.amount_cents < 0) sideSel.value = 'debit';
-        else sideSel.value = 'credit';
-        var memoInp = el('input', 'hb-input'); memoInp.placeholder = 'memo';
-        accSel.onchange = function () { state.catMap[ln.id] = { account_id: parseInt(accSel.value,10), side: sideSel.value, memo: memoInp.value }; };
-        sideSel.onchange = function () { state.catMap[ln.id] = state.catMap[ln.id] || {}; state.catMap[ln.id].side = sideSel.value; };
-        memoInp.oninput = function () { state.catMap[ln.id] = state.catMap[ln.id] || {}; state.catMap[ln.id].memo = memoInp.value; };
-        tr.appendChild(accSel);
-        tr.appendChild(sideSel);
-        tr.appendChild(memoInp);
+        var memoInp = el('input', 'hb-input'); memoInp.placeholder = 'Memo'; memoInp.setAttribute('aria-label', 'Memo for ' + ln.description);
+        var status = el('span', 'hb-pill warn', 'Needs account');
+        function save() {
+          state.catMap[ln.id] = { account_id: parseInt(accSel.value,10) || 0, side: ln.amount_cents < 0 ? 'debit' : 'credit', memo: memoInp.value };
+          status.className = 'hb-pill ' + (accSel.value ? 'ok' : 'warn'); status.textContent = accSel.value ? 'Ready' : 'Needs account';
+          count();
+        }
+        accSel.onchange = save; memoInp.oninput = save;
+        [accSel, memoInp, status].forEach(function (node) { var td = el('td'); td.appendChild(node); tr.appendChild(td); });
         t.appendChild(tr);
       });
       catCard.appendChild(t);
-      var prevBtn = el('button', 'hb-btn', 'Preview JE');
+      count(); var foot = el('div', 'hb-form-row'); foot.appendChild(ready); catCard.appendChild(foot);
+      var prevBtn = el('button', 'hb-btn', 'Review and post');
       prevBtn.onclick = function () { previewCategorize(); };
       var resetBtn = el('button', 'hb-btn secondary', 'Reset');
       resetBtn.onclick = function () { state.catMap = {}; render(); };
@@ -442,49 +494,13 @@
   }
 
   function showCategorizePreview(p) {
-    var m = document.getElementById('hb-main'); if (!m) return;
-    var wrap = el('div', 'hb-preview');
-    wrap.appendChild(el('h4', null, 'JE preview · doc ' + p.preview.doc_num));
-    var t = el('table', 'hb-table');
-    t.innerHTML = '<tr><th>Account</th><th class="r">Debit</th><th class="r">Credit</th></tr>';
-    p.preview.preview_lines.forEach(function (l) {
-      var tr = el('tr');
-      tr.appendChild(el('td', null, l.account_name));
-      tr.appendChild(el('td', 'r', l.debit));
-      tr.appendChild(el('td', 'r', l.credit));
-      t.appendChild(tr);
-    });
-    var ttr = el('tr');
-    ttr.appendChild(el('td', null, 'TOTAL'));
-    ttr.appendChild(el('td', 'r', money(p.preview.total_debits)));
-    ttr.appendChild(el('td', 'r', money(p.preview.total_credits)));
-    t.appendChild(ttr);
-    wrap.appendChild(t);
-    if (p.preview.escalation) {
-      wrap.appendChild(el('div', null, '⚠ ESCALATION REQUIRED:'));
-      p.preview.escalation_reasons.forEach(function (r) {
-        wrap.appendChild(el('div', 'hb-muted', '· ' + r));
-      });
-    }
-    wrap.appendChild(el('div', null, 'Confirm phrase (server-enforced): "' + p.preview.confirm_phrase + '"'));
-    var ta = el('textarea', 'hb-input'); ta.placeholder=PHASE6_TOKEN_PLACEHOLDER; ta.value='';
-    var btn = el('button', 'hb-btn', 'Post JE');
-    var cancel = el('button', 'hb-btn secondary', 'Cancel');
-    cancel.onclick = function () { wrap.remove(); };
-    btn.onclick = function () {
-      var approver = prompt('Approver:'); if (!approver) return;
-      var confirm = prompt('Type exactly: ' + p.preview.confirm_phrase); if (!confirm) return;
-      request(API + '/statements/categorize-post', gate(p.preview_id, confirm, approver, ta.value))
-        .then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
-        .then(function (out){
-          if (out.s >= 400) showError(JSON.stringify(out.j));
-          else { showOk('Posted ' + out.j.doc_num); wrap.remove(); render(); }
-        }).catch(function (e){ showError(e.message); });
-    };
-    wrap.appendChild(el('div', null, 'Approver token (if escalated): '));
-    wrap.appendChild(ta);
-    wrap.appendChild(btn); wrap.appendChild(cancel);
-    m.appendChild(wrap);
+    var v = p.preview;
+    var rows = v.preview_lines.map(function (l) { return [l.account_name, l.debit, l.credit]; });
+    rows.push(['Total', money(v.total_debits), money(v.total_credits)]);
+    approve({ title: 'Post journal entry ' + v.doc_num, phrase: v.confirm_phrase, reasons: v.escalation ? v.escalation_reasons : [],
+      content: lineTable(['Account','Debit','Credit'], rows),
+      submit: function (who, phrase, token) { return request(API + '/statements/categorize-post', gate(p.preview_id, phrase, who, token)); },
+      done: function (j) { showOk('Posted ' + j.doc_num); state.catMap = {}; render(); } });
   }
 
   function checkReconciliation() {
@@ -505,7 +521,7 @@
   function renderSales(main) {
     main.innerHTML = '';
     main.appendChild(el('h2', null, 'Sales'));
-    main.appendChild(el('div', 'hb-muted', 'AR for ' + state.entity + ' · preview->Post via ar.py'));
+    main.appendChild(el('div', 'hb-muted', 'Customers, invoices and payments.'));
     var tabs = el('div', 'hb-tabs-inline');
     var active = state.subRoute || 'customers';
     [['customers','Customers'],['invoices','Invoices'],['aging','AR Aging'],['newinvoice','New Invoice'],['newpayment','Record Payment']].forEach(function (n) {
@@ -627,7 +643,7 @@
   function renderPurchases(main) {
     main.innerHTML = '';
     main.appendChild(el('h2', null, 'Purchases'));
-    main.appendChild(el('div', 'hb-muted', 'AP for ' + state.entity + ' · preview->Post via ar.py'));
+    main.appendChild(el('div', 'hb-muted', 'Vendors, bills and payments.'));
     var tabs = el('div', 'hb-tabs-inline');
     var active = state.subRoute || 'vendors';
     [['vendors','Vendors'],['bills','Bills'],['aging','AP Aging'],['newbill','New Bill'],['newpayment','Record Payment']].forEach(function (n) {
@@ -763,7 +779,7 @@
   function renderReports(main) {
     main.innerHTML = '';
     main.appendChild(el('h2', null, 'Reports'));
-    main.appendChild(el('div', 'hb-muted', 'Generates from headless_books.db GL via report.py (native reportlab/xlsx). PDF opt-in.'));
+    main.appendChild(el('div', 'hb-muted', 'Download any report as Excel or PDF.'));
     var grid = el('div', 'hb-kpi-row');
     [
       ['bs','Balance Sheet'],['pl','Profit & Loss'],['gl','General Ledger'],
@@ -773,8 +789,7 @@
     ].forEach(function (r) {
       var c = el('div', 'hb-kpi hb-account-card');
       c.appendChild(el('div', 'k', r[1]));
-      c.appendChild(el('div', 'v', '-'));
-      c.appendChild(el('div', 'hb-muted', 'report.py ' + r[0]));
+      c.appendChild(el('div', 'hb-muted', 'Excel or PDF'));
       c.onclick = function () { state.reportChoice = r[0]; renderReportRun(main, r[0], r[1]); };
       grid.appendChild(c);
     });
@@ -837,45 +852,16 @@
       }).catch(function (e) { showError(e.message); });
   }
   function showPreview(resp, postPath, extractPreview) {
-    var m = document.getElementById('hb-main'); if (!m) return;
     var p = extractPreview(resp);
-    var wrap = el('div', 'hb-preview');
-    wrap.appendChild(el('h4', null, 'Preview · doc ' + (p.doc_num || '')));
-    if (p.preview_lines) {
-      var t = el('table', 'hb-table');
-      t.innerHTML = '<tr><th>Account</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr>';
-      p.preview_lines.forEach(function (l) {
-        var tr = el('tr');
-        tr.appendChild(el('td', null, l.account_name));
-        tr.appendChild(el('td', 'r', String(l.qty)));
-        tr.appendChild(el('td', 'r', money(l.rate_cents)));
-        tr.appendChild(el('td', 'r', money(l.line_amount_cents)));
-        t.appendChild(tr);
-      });
-      wrap.appendChild(t);
-    }
-    if (p.total_cents !== undefined) wrap.appendChild(el('div', null, 'Total: ' + money(p.total_cents)));
-    if (p.escalation) {
-      wrap.appendChild(el('div', null, '⚠ ESCALATION REQUIRED:'));
-      p.escalation_reasons.forEach(function (r) { wrap.appendChild(el('div', 'hb-muted', '· ' + r)); });
-    }
-    wrap.appendChild(el('div', null, 'Confirm phrase: "' + p.confirm_phrase + '"'));
-    var ta = el('textarea', 'hb-input'); ta.placeholder='PHASE6_APPROVER_TOKEN (vault)'; ta.value='';
-    var btn = el('button', 'hb-btn', 'Post');
-    var cancel = el('button', 'hb-btn secondary', 'Cancel');
-    cancel.onclick = function () { wrap.remove(); };
-    btn.onclick = function () {
-      var approver = prompt('Approver (not console):'); if (!approver) return;
-      var confirm = prompt('Type exactly: ' + p.confirm_phrase); if (!confirm) return;
-      request(API + postPath, gate(resp.preview_id, confirm, approver, ta.value)).then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
-        .then(function (out){
-          if (out.s >= 400) showError(JSON.stringify(out.j));
-          else { showOk('Posted.'); wrap.remove(); render(); }
-        }).catch(function (e){ showError(e.message); });
-    };
-    wrap.appendChild(el('div', null, 'Approver token (if escalated): ')); wrap.appendChild(ta);
-    wrap.appendChild(btn); wrap.appendChild(cancel);
-    m.appendChild(wrap);
+    var content = p.preview_lines
+      ? lineTable(['Account','Qty','Rate','Amount'], p.preview_lines.map(function (l) {
+          return [l.account_name, String(l.qty), money(l.rate_cents), money(l.line_amount_cents)]; }))
+      : el('div', 'hb-muted', 'Review the payment below before posting.');
+    if (p.total_cents !== undefined) { var wrap = el('div'); wrap.appendChild(content); wrap.appendChild(el('div', 'hb-form-row', 'Total ' + money(p.total_cents))); content = wrap; }
+    approve({ title: p.doc_num ? 'Post document ' + p.doc_num : 'Post payment', phrase: p.confirm_phrase,
+      reasons: p.escalation ? p.escalation_reasons : [], content: content,
+      submit: function (who, phrase, token) { return request(API + postPath, gate(resp.preview_id, phrase, who, token)); },
+      done: function () { showOk('Posted.'); render(); } });
   }
 
   // ---- bootstrap ------------------------------------------------------------
@@ -893,6 +879,7 @@
   }
   function mount(node) {
     root = node;
+    root.classList.add('hb-root');
     root.appendChild(st);
     api('/entities').then(function (d) { state.entityList = d.entities; render(); })
       .catch(function (e) { if (root) root.appendChild(el('div', 'hb-empty', 'API not reachable: ' + e.message)); });
