@@ -7,7 +7,7 @@ from fastapi import Body, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import core, db, export, modules, reports
+from . import core, db, export, modules, qbo, reports
 from .core import BooksError
 from .mcp_server import build_mcp
 
@@ -257,6 +257,40 @@ def create_app():
                 return done(core.close_period(con, user, ent, body.get("month")))
             if action == "reopen":
                 return done(core.reopen_period(con, user, ent, body.get("month"), body.get("reason")))
+            raise BooksError("unknown action", 404)
+        return scoped(request, code, fn, True)
+
+    # ---- QuickBooks import ---------------------------------------------------
+    @app.get("/api/e/{code}/imports")
+    def imports(code: str, request: Request):
+        def fn(con, user, ent):
+            core.require(user, "approver")
+            return qbo.batches(con, ent, user)
+        return scoped(request, code, fn)
+
+    @app.post("/api/e/{code}/imports")
+    def add_import(code: str, request: Request, body: dict = Body(...)):
+        """preview=true runs the whole import and then throws it away."""
+        class Preview(Exception):
+            pass
+
+        def fn(con, user, ent):
+            result = qbo.run_import(con, user, ent, body.get("as_of"), body.get("files"))
+            if body.get("preview"):
+                raise Preview(result)
+            return result
+        try:
+            return scoped(request, code, fn, True)
+        except Preview as preview:
+            return preview.args[0]
+
+    @app.post("/api/e/{code}/imports/{batch_id}/{action}")
+    def decide_import(code: str, batch_id: int, action: str, request: Request, body: dict = Body(...)):
+        def fn(con, user, ent):
+            if action == "approve":
+                return {"status": qbo.approve_batch(con, user, ent, batch_id, body.get("confirm"), body.get("password"))}
+            if action == "reject":
+                return done(qbo.reject_batch(con, user, ent, batch_id, body.get("reason")))
             raise BooksError("unknown action", 404)
         return scoped(request, code, fn, True)
 

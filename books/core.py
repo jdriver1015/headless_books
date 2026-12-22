@@ -437,10 +437,19 @@ def approval_rules(con, e) -> dict:
             "confirm_phrase": confirm_phrase(e)}
 
 
+def in_open_import(con, entry_id) -> bool:
+    """True while an imported entry is waiting; those are decided as a whole batch."""
+    return bool(con.execute("SELECT 1 FROM batch_entries x JOIN import_batches b ON b.id=x.batch_id"
+                            " WHERE x.entry_id=? AND b.approved_at IS NULL AND b.rejected_at IS NULL",
+                            (entry_id,)).fetchone())
+
+
 def approve_block(con, actor, e) -> str:
     """Why this person may not approve this entry, or '' if they may."""
     if e["status"] != "pending":
         return f"the entry is {e['status']}, not awaiting approval"
+    if in_open_import(con, e["id"]):
+        return "it is part of a QuickBooks import; approve the import as a whole"
     if actor["kind"] != "human":
         return "only a person can approve"
     if RANK[actor["role"]] < RANK["approver"]:
@@ -490,6 +499,8 @@ def reject_entry(con, actor, entry_id, reason) -> None:
     e = entry_row(con, entry_id)
     if e["status"] != "pending":
         raise BooksError("only a pending entry can be rejected", 409)
+    if in_open_import(con, entry_id):
+        raise BooksError("this is part of a QuickBooks import; reject the import as a whole", 409)
     if not (reason or "").strip():
         raise BooksError("give a reason so the preparer can fix it")
     con.execute("UPDATE entries SET status='draft', reject_reason=?, first_approver=NULL WHERE id=?",

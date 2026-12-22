@@ -94,7 +94,7 @@ async function start() {
   render();
 }
 
-const NAV = [['dashboard', 'Dashboard'], ['approvals', 'Approvals'], ['journal', 'Journal entries'], ['accounts', 'Chart of accounts'], ['banking', 'Banking'], ['sales', 'Sales'], ['purchases', 'Purchases'], ['reports', 'Reports'], ['close', 'Period close'], ['admin', 'Admin']];
+const NAV = [['dashboard', 'Dashboard'], ['approvals', 'Approvals'], ['journal', 'Journal entries'], ['accounts', 'Chart of accounts'], ['banking', 'Banking'], ['sales', 'Sales'], ['purchases', 'Purchases'], ['reports', 'Reports'], ['close', 'Period close'], ['import', 'QuickBooks import'], ['admin', 'Admin']];
 let renderSeq = 0;
 async function render() {
   if (!me) return;
@@ -107,7 +107,7 @@ async function render() {
   const side = h('nav', { class: 'side', 'aria-label': 'Main' },
     h('div', { class: 'brand' }, h('span', { class: 'mark' }, 'HB'), 'Headless Books'),
     h('label', { class: 'company' }, 'Company', select),
-    NAV.filter(([k]) => k !== 'admin' || can('admin')).map(([k, t]) => h('a', { href: '#/' + k, class: (page === k || (page === 'entry' && k === 'journal') || (page === 'statement' && k === 'banking')) ? 'active' : null }, t, k === 'approvals' ? badge : null)),
+    NAV.filter(([k]) => (k !== 'admin' || can('admin')) && (k !== 'import' || can('approver'))).map(([k, t]) => h('a', { href: '#/' + k, class: (page === k || (page === 'entry' && k === 'journal') || (page === 'statement' && k === 'banking')) ? 'active' : null }, t, k === 'approvals' ? badge : null)),
     h('div', { class: 'who' }, me.user.name + ' (' + me.user.role + ')', h('br'), h('a', { href: '#', onclick: async (e) => { e.preventDefault(); await api('/logout', {}); me = null; showLogin(); } }, 'Sign out')));
   main.append(h('div', { class: 'muted' }, 'Loading…'));
   app.replaceChildren(h('div', { class: 'shell' }, side, main));
@@ -139,7 +139,10 @@ const PAGES = {
 
   async approvals() {
     const rows = await co('/entries?status=pending');
-    return [head('Approvals', 'Entries waiting for someone other than the preparer'), card(table(entryColumns, rows, { click: openEntry, empty: 'Nothing is waiting.' }))];
+    const waiting = can('approver') ? (await co('/imports')).filter((b) => b.status === 'pending') : [];
+    return [head('Approvals', 'Entries waiting for someone other than the preparer'),
+      waiting.map((b) => h('div', { class: 'note warn' }, h('a', { href: '#/import' }, `A QuickBooks import of ${b.summary.entries} entries is waiting. It is approved as a whole.`))),
+      card(table(entryColumns, rows, { click: openEntry, empty: 'Nothing is waiting.' }))];
   },
 
   async journal(arg) {
@@ -251,6 +254,54 @@ const PAGES = {
       can('approver') && h('div', { class: 'card row' }, month.node, btn('Close month', () => act(() => co('/periods/close', { month: month.input.value }), 'Month closed'))),
       card(table([{ label: 'Month', key: 'month' }, { label: 'Closed by', key: 'closed_by' }, { label: 'When (UTC)', render: (r) => r.closed_at.replace('T', ' ').slice(0, 19) },
         { label: '', render: (r) => can('admin') && r === rows[0] ? btn('Reopen', () => form('Reopen ' + r.month, [['reason', 'Reason (recorded in the audit log)', { rows: 3 }]], 'Reopen', (v) => co('/periods/reopen', { month: r.month, ...v })), 'small plain') : '' }], rows, { empty: 'No months closed yet.' }))];
+  },
+
+  async import() {
+    const batches = await co('/imports');
+    const spec = [['accounts', 'Account List', 'required'], ['trial_balance', 'Trial Balance as of the cutover date', 'required'], ['journal', 'Journal, all dates', 'optional: brings history'], ['ar_detail', 'A/R Aging Detail', 'needed if receivables have a balance'], ['ap_detail', 'A/P Aging Detail', 'needed if payables have a balance'], ['customers', 'Customer list', 'optional'], ['vendors', 'Vendor list', 'optional']];
+    const asOf = field('Cutover date', { type: 'date', value: lastMonthEnd() });
+    const inputs = spec.map(([key, label, hint]) => [key, label, hint, h('input', { type: 'file', accept: '.xlsx,.csv', 'aria-label': label, onchange: () => { start_.disabled = true; out.replaceChildren(); } })]);
+    const out = h('div');
+    const encode = (file) => new Promise((done, fail) => { const r = new FileReader(); r.onload = () => done({ name: file.name, data: r.result.split(',')[1] || '' }); r.onerror = () => fail(new Error('Could not read ' + file.name)); r.readAsDataURL(file); });
+    const send = async (preview) => {
+      const files = {};
+      for (const [key, , , input] of inputs) if (input.files[0]) files[key] = await encode(input.files[0]);
+      return co('/imports', { as_of: asOf.input.value, files, preview });
+    };
+    const check = async () => {
+      out.replaceChildren(h('div', { class: 'muted' }, 'Checking…'));
+      try {
+        const r = await send(true);
+        start_.disabled = false;
+        out.replaceChildren(card(h('h2', null, 'Ties to the QuickBooks trial balance'),
+          h('div', { class: 'muted' }, `${r.accounts} accounts, ${r.entries} entries, ${r.open_items.invoice || 0} open invoices, ${r.open_items.bill || 0} open bills. Nothing has been saved yet.`),
+          r.warnings.map((w) => h('div', { class: 'note warn' }, w)),
+          table([{ label: 'Account', render: (p) => p.number + '  ' + p.name }, { label: 'QuickBooks', key: 'quickbooks_cents', money: true }, { label: 'Imported', key: 'imported_cents', money: true }, { label: 'Difference', key: 'difference_cents', money: true }], r.proof)));
+      } catch (e) { start_.disabled = true; out.replaceChildren(h('div', { class: 'note bad', role: 'alert' }, e.message)); }
+    };
+    const start_ = btn('Import for approval', async () => {
+      start_.disabled = true;
+      try { await send(false); toast('Imported. Another approver now has to approve it.'); render(); } catch (e) { toast(e.message, true); }
+    });
+    start_.disabled = true;
+    const decide = (b) => {
+      const confirm = field('Confirmation', { autocomplete: 'off' }), password = field('Your password', { type: 'password', autocomplete: 'current-password' });
+      drawer('Approve import', [h('div', { class: 'muted' }, `Run by ${b.imported_by}. ${b.summary.entries} entries as of ${b.as_of}.`),
+        table([{ label: 'Account', render: (p) => p.name }, { label: 'Balance', key: 'imported_cents', money: true }], b.summary.proof),
+        h('div', { class: 'muted' }, 'Type this to confirm:'), h('div', { class: 'phrase' }, b.confirm_phrase), confirm.node, password.node], 'Approve', async () => {
+        const r = await co(`/imports/${b.id}/approve`, { confirm: confirm.input.value, password: password.input.value });
+        toast(r.status === 'posted' ? 'Import posted' : 'First approval recorded; a second approver is needed');
+      });
+    };
+    const open = batches.some((b) => b.status !== 'rejected');
+    return [head('QuickBooks import', 'Export each report from QuickBooks Online to Excel. Use accrual basis.'),
+      batches.map((b) => card(h('div', { class: 'row' }, h('h2', null, `Import of ${b.summary.entries} entries as of ${b.as_of}`), pill(b.status, b.status === 'posted' ? 'good' : b.status === 'pending' ? 'wait' : '')),
+        h('div', { class: 'muted' }, `Run by ${b.imported_by}.` + (b.reject_reason ? ' Rejected: ' + b.reject_reason : '')),
+        b.status === 'pending' && b.approve_block && h('div', { class: 'note' }, 'You cannot approve this: ' + b.approve_block + '.'),
+        b.status === 'pending' && h('div', { class: 'row' }, !b.approve_block && btn('Review and approve', () => decide(b)), btn('Reject', () => form('Reject import', [['reason', 'Reason', { rows: 3 }]], 'Reject', (v) => co(`/imports/${b.id}/reject`, v)), 'plain')))),
+      !open && card(h('h2', null, 'Files'), asOf.node, table([{ label: 'QuickBooks report', render: (r) => r[1] }, { label: '', render: (r) => h('span', { class: 'muted' }, r[2]) }, { label: 'File', render: (r) => r[3] }], inputs),
+        h('div', { class: 'row' }, btn('Check files', check, 'plain'), start_)),
+      out];
   },
 
   async admin() {

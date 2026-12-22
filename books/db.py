@@ -88,6 +88,15 @@ CREATE TABLE IF NOT EXISTS audit(
   entity_id INTEGER, action TEXT NOT NULL, object TEXT NOT NULL, detail TEXT NOT NULL,
   prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
 
+CREATE TABLE IF NOT EXISTS import_batches(
+  id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL REFERENCES entities(id), as_of TEXT NOT NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, summary TEXT NOT NULL,
+  first_approver INTEGER REFERENCES users(id), approved_by INTEGER REFERENCES users(id), approved_at TEXT,
+  rejected_at TEXT, reject_reason TEXT);
+CREATE TABLE IF NOT EXISTS batch_entries(
+  batch_id INTEGER NOT NULL REFERENCES import_batches(id),
+  entry_id INTEGER NOT NULL UNIQUE REFERENCES entries(id));
+
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
   BEGIN SELECT RAISE(ABORT,'the audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit

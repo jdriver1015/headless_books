@@ -60,9 +60,34 @@ Trial balance, balance sheet, income statement (with prior period or prior year)
 flow (indirect), general ledger, journal, A/R and A/P aging, bank reconciliation, unposted entries, audit
 trail. Each shows its tie-out checks and exports to Excel, CSV and PDF.
 
+## Bring a company over from QuickBooks Online
+
+Create the company, then open **QuickBooks import** (approver or admin). Export each report to Excel or CSV,
+accrual basis:
+
+| Report | Needed |
+| --- | --- |
+| Account List (with account numbers if you use them) | always |
+| Trial Balance as of the cutover date | always |
+| Journal, all dates | to bring history; without it only balances come over |
+| A/R Aging Detail, A/P Aging Detail, as of the cutover date | when those accounts have a balance |
+| Customer list, Vendor list | optional |
+
+**Check files** runs the whole import and saves nothing. It is refused unless it reproduces the QuickBooks trial
+balance to the cent and the agings equal the receivable and payable accounts. **Import for approval** stages one
+batch that another person approves or rejects as a whole. Agents cannot import.
+
+- The company must have no entries. Its starter accounts are replaced by the QuickBooks chart.
+- Use a month-end you have reconciled, and after it has passed. For a January 1 switch, import December 31 in January.
+- Uncleared checks and deposits at cutover can be matched to their history entries. A balances-only import has no
+  entries to match them to, so bring history if any are outstanding. Any still uncleared after the first statement
+  will keep that reconciliation from reaching zero.
+- Unapplied customer or vendor credits must be applied in QuickBooks first.
+- The fiscal year is assumed to be the calendar year.
+
 ## Before using it for real books
 
-- There is no importer for QuickBooks or for the earlier ledger. Balances go in as an "opening balances" entry.
+- There is no importer for the earlier ledger. The QuickBooks importer has not yet been run on a real export.
 - It listens on this computer only. To share it, put it behind an HTTPS reverse proxy and set
   `BOOKS_HOSTS=books.example.com` and `BOOKS_SECURE_COOKIE=1`. There is no multi-factor sign-in.
 - Back up with `python -m books backup <new-file>`. Anyone who can write to the database file can get around
