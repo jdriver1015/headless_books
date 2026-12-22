@@ -238,24 +238,41 @@ const PAGES = {
   async statement(id) {
     const [r, accounts] = await Promise.all([co('/statements/' + id), co('/accounts')]);
     const open = !r.reconciled_at && can('preparer');
+    const match = (ln, ids) => co(`/statement-lines/${ln.id}/match`, { entry_id: ids });
+    const several = (ln) => {
+      const sign = Math.sign(ln.amount_cents);
+      const rows = [...r.unclaimed].sort((a, b) => (Math.sign(b.amount_cents) === sign) - (Math.sign(a.amount_cents) === sign) || a.tx_date.localeCompare(b.tx_date));
+      const total = h('div', { class: 'note warn', role: 'status' });
+      const boxes = rows.map((e) => h('input', { type: 'checkbox', value: e.id, 'aria-label': 'Include entry ' + e.doc_num, onchange: () => sum() }));
+      const sum = () => {
+        const picked = rows.filter((_, i) => boxes[i].checked), t = picked.reduce((a, e) => a + e.amount_cents, 0), left = ln.amount_cents - t;
+        total.textContent = `${picked.length} chosen, ${money(t)} of ${money(ln.amount_cents)}. ` + (left ? `${money(left)} left.` : 'Adds up.');
+        total.className = 'note' + (left ? ' warn' : '');
+      };
+      sum();
+      drawer(`Match ${money(ln.amount_cents)} on ${ln.tx_date}`, [h('div', { class: 'muted' }, ln.description), total,
+        table([{ label: '', render: (e) => boxes[rows.indexOf(e)] }, { label: 'Entry', key: 'doc_num' }, { label: 'Date', key: 'tx_date' }, { label: 'Payee', render: (e) => e.payee || e.memo }, { label: 'Amount', key: 'amount_cents', money: true }], rows, { empty: 'No unmatched entries on or before the statement date.' })],
+        'Match', () => match(ln, rows.filter((_, i) => boxes[i].checked).map((e) => e.id)));
+    };
     const cell = (ln) => {
-      if (ln.entry_id) return h('div', { class: 'row' }, h('a', { href: '#/entry/' + ln.entry_id }, 'Entry ' + ln.doc_num), pill(ln.cleared ? 'cleared' : ln.entry_status, ln.cleared ? 'good' : 'wait'), open && btn('Unmatch', () => act(() => co(`/statement-lines/${ln.id}/match`, { entry_id: null })), 'small plain'));
-      if (!open) return pill('no entry', 'bad');
+      if (ln.matches.length) return h('div', { class: 'row' }, ln.matches.map((m) => h('a', { href: '#/entry/' + m.entry_id }, 'Entry ' + m.doc_num)), pill(ln.cleared ? 'cleared' : ln.matches.some((m) => m.status !== 'posted') ? 'pending' : 'does not add up', ln.cleared ? 'good' : 'wait'), open && btn('Unmatch', () => act(() => match(ln, null)), 'small plain'));
+      if (!open) return pill(ln.cleared ? 'cleared' : 'no entry', ln.cleared ? 'good' : 'bad');
+      const many = r.unclaimed.length > 1 && btn('Match several', () => several(ln), 'small plain');
       if (ln.candidates.length) {
-        const match = (entryId) => act(() => co(`/statement-lines/${ln.id}/match`, { entry_id: entryId }), 'Matched');
         const label = (c) => `${c.doc_num} ${c.payee || 'no payee'} (${c.tx_date})`;
-        if (ln.candidates.length === 1) return btn('Match ' + label(ln.candidates[0]), () => match(ln.candidates[0].id), 'small plain');
+        const one = (id) => act(() => match(ln, id), 'Matched');
+        if (ln.candidates.length === 1) return h('div', { class: 'row' }, btn('Match ' + label(ln.candidates[0]), () => one(ln.candidates[0].id), 'small plain'), many);
         const pick = h('select', { 'aria-label': 'Entry to match to ' + ln.description }, ln.candidates.map((c) => h('option', { value: c.id }, label(c))));
-        return h('div', { class: 'row' }, pick, btn('Match', () => match(+pick.value), 'small'));
+        return h('div', { class: 'row' }, pick, btn('Match', () => one(+pick.value), 'small'), many);
       }
       const select = h('select', { 'aria-label': 'Account for ' + ln.description }, accountOptions(accounts, (a) => a.number !== r.number && !a.subtype.startsWith('accounts_')).map(([v, t]) => h('option', { value: v }, t)));
-      return h('div', { class: 'row' }, select, btn('Submit', () => act(() => co(`/statement-lines/${ln.id}/categorize`, { account: select.value }), 'Entry submitted for approval'), 'small'));
+      return h('div', { class: 'row' }, select, btn('Submit', () => act(() => co(`/statement-lines/${ln.id}/categorize`, { account: select.value }), 'Entry submitted for approval'), 'small'), many);
     };
     return [head(r.account + ' statement', `${r.period_start} to ${r.period_end}`,
       btn('Reconciliation report', () => { sessionStorage.setItem('statement', id); go('#/reports/bank_reconciliation'); }, 'plain'),
       !r.reconciled_at && can('approver') && btn('Remove statement', () => drawer('Remove this statement?', h('div', null, 'The imported lines and their matches are removed. Journal entries stay.'), 'Remove', async () => { await co(`/statements/${id}/delete`, {}); location.hash = '#/banking'; }), 'plain'),
       !r.reconciled_at && can('approver') && h('button', { class: 'btn', disabled: !r.can_close, onclick: () => act(() => co(`/statements/${id}/close`, {}), 'Reconciled') }, 'Close reconciliation')),
-      open && r.lines.some((l) => !l.entry_id) && h('div', { class: 'row noprint' }, btn('Apply bank rules', () => act(async () => { const out = await co(`/statements/${id}/apply-rules`, {}); toast(`Entries submitted: ${out.created.length}. Lines left for you: ${out.left}.`); }), 'plain')),
+      open && r.lines.some((l) => !l.matches.length) && h('div', { class: 'row noprint' }, btn('Apply bank rules', () => act(async () => { const out = await co(`/statements/${id}/apply-rules`, {}); toast(`Entries submitted: ${out.created.length}. Lines left for you: ${out.left}.`); }), 'plain')),
       r.reconciled_at && h('div', { class: 'note' }, 'Reconciled ' + r.reconciled_at.slice(0, 10) + '.'),
       h('div', { class: 'kpis' }, [['Statement closing', r.closing_cents], ['Book balance', r.book_cents], ['Outstanding', r.outstanding_cents], ['Difference', r.difference_cents]].map(([k, v]) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, money(v))))),
       card(table([{ label: 'Date', key: 'tx_date' }, { label: 'Description', key: 'description' }, { label: 'Amount', key: 'amount_cents', money: true }, { label: 'Books', render: cell }], r.lines))];

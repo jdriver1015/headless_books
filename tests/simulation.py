@@ -168,6 +168,8 @@ class Sim:
                 continue
             paid_on = 2 + i % 3
             self.pay("invoice", inv, day(paid_on), amount, day(paid_on + 1), f"DEPOSIT {name}")
+            if paid_on == 2:
+                self.cash[-1]["batch"] = "LOCKBOX DEPOSIT"  # banked together, one line on the statement
         # concession credit on the resident who has not paid
         out = self.call("sam", "post", "/credits", {"kind": "invoice", "document_id": invoices[11]["id"],
                         "date": day(8), "amount": "150.00", "account": "4000", "memo": "Move-in concession"})
@@ -227,6 +229,7 @@ class Sim:
         for account, bank_id in self.bank.items():
             lines = sorted((x for x in self.cash if x["account"] == account and x["bank_date"][:7] == m),
                            key=lambda x: x["bank_date"])
+            lines = self.bank_lines(lines)
             opening = self.opening_bank[account]
             closing = opening + sum(x["amount"] for x in lines)
             csv = "Date,Description,Amount\n" + "\n".join(
@@ -247,15 +250,16 @@ class Sim:
                             and x["amount"] == row["amount_cents"])
                 todo.remove(item)
                 if item.get("code"):
-                    assert row["entry_id"], f"rule did not code {row['description']}"
-                    self.approve(row["entry_id"])
+                    assert row["matches"], f"rule did not code {row['description']}"
+                    self.approve(row["matches"][0]["entry_id"])
                     self.note(row["tx_date"], account, item["amount"])
                     self.note(row["tx_date"], item["code"], -item["amount"])
-                elif not row["entry_id"]:
-                    offered = [x["id"] for x in row["candidates"]]
-                    if item["entry"] not in offered:
-                        self.findings.append(f"{row['description']} {d(item['amount'])}: right entry not offered")
-                    self.call("sam", "post", f"/statement-lines/{row['id']}/match", {"entry_id": item["entry"]})
+                elif not row["matches"]:
+                    if len(item["entries"]) == 1:
+                        offered = [x["id"] for x in row["candidates"]]
+                        if item["entries"][0] not in offered:
+                            self.findings.append(f"{row['description']} {d(item['amount'])}: right entry not offered")
+                    self.call("sam", "post", f"/statement-lines/{row['id']}/match", {"entry_id": item["entries"]})
             r = self.call("priya", "get", f"/statements/{sid}")
             waiting = sum(x["amount"] for x in self.cash
                           if x["account"] == account and x["book_date"] and x["book_date"] <= end < x["bank_date"])
@@ -301,6 +305,22 @@ class Sim:
             assert r.status_code == 200 and len(r.content) > 100, fmt
         return net
 
+    @staticmethod
+    def bank_lines(items):
+        """What the bank shows: items banked together come through as one line."""
+        out, batches = [], {}
+        for x in items:
+            if not x.get("batch"):
+                out.append({**x, "entries": [x.get("entry")]})
+                continue
+            key = (x["bank_date"], x["batch"])
+            if key not in batches:
+                batches[key] = dict(bank_date=x["bank_date"], desc=x["batch"], amount=0, entries=[])
+                out.append(batches[key])
+            batches[key]["amount"] += x["amount"]
+            batches[key]["entries"].append(x["entry"])
+        return sorted(out, key=lambda x: x["bank_date"])
+
     def december(self):
         """Partial December, with its bank file written out but not imported, to try by hand."""
         first = lambda x: f"2026-12-{x:02d}"
@@ -308,9 +328,11 @@ class Sim:
             name = f"Unit {101 + i} {NAMES[i]}"
             inv = self.document("invoice", name, first(1), first(5), "4000", c(rent), attach=False)
             self.pay("invoice", inv, first(2 + i % 3), c(rent), first(3 + i % 3), f"DEPOSIT {name}")
+            if i % 3 == 0:
+                self.cash[-1]["batch"] = "LOCKBOX DEPOSIT"
         lines = sorted((x for x in self.cash if x["account"] == "1000" and "2026-12-01" <= x["bank_date"] <= "2026-12-18"),
                        key=lambda x: x["bank_date"])
-        lines += [dict(bank_date=first(18), desc="Monthly service fee", amount=-c(35))]
+        lines = self.bank_lines(lines) + [dict(bank_date=first(18), desc="Monthly service fee", amount=-c(35))]
         opening = self.opening_bank["1000"]
         closing = opening + sum(x["amount"] for x in lines)
         Path(self.folder, "bank-1000-2026-12.csv").write_text("Date,Description,Amount\n" + "".join(

@@ -565,7 +565,8 @@ def void_entry(con, actor, entry_id) -> None:
         raise BooksError("only a draft can be voided; reverse a posted entry instead", 409)
     if actor["id"] != e["created_by"] and RANK[actor["role"]] < RANK["approver"]:
         raise BooksError("you can void only your own drafts", 403)
-    con.execute("UPDATE statement_lines SET entry_id=NULL WHERE entry_id=?", (entry_id,))
+    con.execute("DELETE FROM statement_matches WHERE line_id IN"
+                " (SELECT line_id FROM statement_matches WHERE entry_id=?)", (entry_id,))
     con.execute("UPDATE entries SET status='void' WHERE id=?", (entry_id,))
     audit(con, actor, e["entity_id"], "entry.void", f"entry:{e['doc_num']}")
 

@@ -187,7 +187,7 @@ def test_bank_import_and_reconciliation_gate(key):
             modules.import_statement(con, sam, ent, 1, "2030-01-01", "2030-01-31", "0", "5",
                                      "Date,Description,Amount\n2030-01-02,x,4")
         for ln in modules.reconciliation(con, ent, sid)["lines"]:
-            if not ln["entry_id"]:
+            if not ln["matches"]:
                 account = "4900" if ln["amount_cents"] > 0 else "6400"
                 approve(con, priya, modules.categorize_line(con, sam, ent, ln["id"], account))
         done = modules.reconciliation(con, ent, sid)

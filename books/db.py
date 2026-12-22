@@ -83,6 +83,10 @@ CREATE TABLE IF NOT EXISTS statement_lines(
   id INTEGER PRIMARY KEY, statement_id INTEGER NOT NULL REFERENCES statements(id),
   tx_date TEXT NOT NULL, description TEXT NOT NULL, amount_cents INTEGER NOT NULL,
   entry_id INTEGER REFERENCES entries(id));
+-- A bank line may be made up of several entries (one deposit for many receipts).
+CREATE TABLE IF NOT EXISTS statement_matches(
+  line_id INTEGER NOT NULL REFERENCES statement_lines(id), entry_id INTEGER NOT NULL REFERENCES entries(id),
+  PRIMARY KEY(line_id, entry_id));
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, at TEXT NOT NULL, user_id INTEGER, username TEXT NOT NULL,
   entity_id INTEGER, action TEXT NOT NULL, object TEXT NOT NULL, detail TEXT NOT NULL,
@@ -170,6 +174,12 @@ def init() -> None:
     try:
         con.execute("PRAGMA journal_mode=WAL")
         con.executescript(SCHEMA)
+        # Databases from before multi-entry matching kept one entry on the line itself.
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("INSERT OR IGNORE INTO statement_matches SELECT id, entry_id FROM statement_lines"
+                    " WHERE entry_id IS NOT NULL")
+        con.execute("UPDATE statement_lines SET entry_id=NULL WHERE entry_id IS NOT NULL")
+        con.execute("COMMIT")
     finally:
         con.close()
 

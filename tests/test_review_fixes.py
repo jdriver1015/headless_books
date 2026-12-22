@@ -148,7 +148,7 @@ def bank_setup(con):
 
     def settle(sid):
         for ln in modules.reconciliation(con, x.ent, sid)["lines"]:
-            if not ln["entry_id"] and ln["amount_cents"]:
+            if not ln["matches"] and ln["amount_cents"]:
                 modules.match_line(con, x.sam, x.ent, ln["id"], ln["candidates"][0]["id"])
         r = modules.reconciliation(con, x.ent, sid)
         assert r["can_close"], (r["difference_cents"], r["uncleared"], r["outstanding"])
@@ -218,3 +218,49 @@ def test_oversized_and_odd_requests():
         web.headers["X-Books"] = "1"
         assert web.post("/api/login", json={"username": "x" * 20000}).status_code == 413
         assert web.post("/api/login", json={"username": 5, "password": 5}).status_code == 401
+
+
+def test_one_deposit_made_of_several_receipts():
+    with db.session(True) as con:
+        x, statement, _ = bank_setup(con)
+        a = x.post("2026-11-03", x.money("1000", 1450))
+        b = x.post("2026-11-03", x.money("1000", 1600))
+        fee = x.post("2026-11-03", x.money("1000", -35))
+        sid = statement("2026-11-01", "2026-11-30", "0", "3015", ("2026-11-04", "LOCKBOX", "3015"))
+        line = modules.reconciliation(con, x.ent, sid)["lines"][0]
+        for wrong in ([a, b], [a, a, b, fee], [a, 999999]):
+            with pytest.raises(core.BooksError):
+                modules.match_line(con, x.sam, x.ent, line["id"], wrong)
+        modules.match_line(con, x.sam, x.ent, line["id"], [a, b, fee])
+        r = modules.reconciliation(con, x.ent, sid)
+        assert r["can_close"] and not r["unclaimed"] and modules.statements(con, x.ent)[0]["unmatched"] == 0
+        report = reports.run(con, x.ent, "bank_reconciliation", {"statement": str(sid)})
+        assert all(c["ok"] for c in report["checks"])
+        modules.match_line(con, x.sam, x.ent, line["id"], None)
+        assert modules.reconciliation(con, x.ent, sid)["uncleared"] == 1
+
+
+def test_voiding_one_entry_releases_the_whole_group():
+    with db.session(True) as con:
+        x, statement, _ = bank_setup(con)
+        a, b = (core.create_entry(con, x.sam, x.ent, "2026-11-03", "t", x.money("1000", n), submit=True)
+                for n in (10, 20))
+        sid = statement("2026-11-01", "2026-11-30", "0", "30", ("2026-11-04", "dep", "30"))
+        line = modules.reconciliation(con, x.ent, sid)["lines"][0]
+        modules.match_line(con, x.sam, x.ent, line["id"], [a, b])
+        assert not modules.reconciliation(con, x.ent, sid)["lines"][0]["cleared"]  # still pending
+        core.reject_entry(con, x.priya, a, "no")
+        core.void_entry(con, x.sam, a)
+        assert not modules.reconciliation(con, x.ent, sid)["lines"][0]["matches"]
+
+
+def test_old_single_matches_are_carried_over():
+    with db.session(True) as con:
+        x, statement, _ = bank_setup(con)
+        a = x.post("2026-11-03", x.money("1000", 10))
+        sid = statement("2026-11-01", "2026-11-30", "0", "10", ("2026-11-04", "dep", "10"))
+        con.execute("UPDATE statement_lines SET entry_id=? WHERE statement_id=?", (a, sid))
+        ent = x.ent
+    db.init()
+    with db.session() as con:
+        assert modules.reconciliation(con, ent, sid)["lines"][0]["matches"][0]["entry_id"] == a

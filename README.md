@@ -68,6 +68,8 @@ trail. Each shows its tie-out checks and exports to Excel, CSV and PDF.
 - **Accruals:** give an entry a reversal date. Once it posts, the reversal is queued for approval.
 - **Supporting files:** attach up to 10 MB per file to any entry. They can be removed only while it is a draft.
 - **Credits:** **Credit** on an open invoice or bill reduces it without money moving.
+- **Batched deposits:** **Match several** ties one bank line to any entries that add up to it, including a
+  fee netted against receipts.
 - **Bank rules:** code statement lines by their description. Rules only submit entries, and skip lines that
   might match something already booked.
 - **Budgets:** by account and month, with a Budget vs Actual report.
@@ -122,7 +124,6 @@ serve. Users `alex`, `priya`, `kim` and `sam`, password `test-only-password`.
 - Back up with `python -m books backup <new-file>`. Anyone who can write to the database file can get around
   the controls, so restrict access to it.
 - The first statement imported for a bank account assumes earlier activity is within its opening balance.
-- A bank line matches exactly one entry. One deposit covering several receipts cannot be matched yet.
 - A rejected QuickBooks import leaves the imported chart of accounts in place.
 - Not built: standalone customer or vendor credits, sales tax, multiple currencies, intercompany
   eliminations, payment sending (payments are records only).

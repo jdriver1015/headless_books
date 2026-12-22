@@ -268,7 +268,7 @@ def apply_rules(con, actor, ent, statement_id) -> dict:
     all_rules = rules(con, ent)
     created, skipped = [], 0
     for ln in modules.reconciliation(con, ent, statement_id)["lines"]:
-        if ln["entry_id"]:
+        if ln["matches"]:
             continue
         hits = [r for r in all_rules if r["contains"].lower() in ln["description"].lower()]
         if ln["candidates"] or len({r["number"] for r in hits}) != 1:

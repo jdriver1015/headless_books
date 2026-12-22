@@ -462,7 +462,7 @@ def bank_reconciliation(con, ent, statement):
              row("total", name="Book balance", amount=r["book_cents"]),
              row("section", name="Statement lines")]
     rows += [row(name=f"{ln['tx_date']}  {ln['description']}  "
-                 f"[{ln['doc_num'] if ln['cleared'] else 'NOT CLEARED'}]", amount=ln["amount_cents"])
+                 f"[{', '.join(m['doc_num'] for m in ln['matches']) if ln['cleared'] else 'NOT CLEARED'}]", amount=ln["amount_cents"])
              for ln in r["lines"]]
     state = f"reconciled {r['reconciled_at'][:10]}" if r["reconciled_at"] else "not yet closed"
     return dict(subtitle=f"{r['account']}, {r['period_start']} to {r['period_end']}, {state}", rows=rows,

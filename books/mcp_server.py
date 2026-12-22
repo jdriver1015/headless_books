@@ -174,10 +174,11 @@ def build_mcp() -> MCPServer:
             con, user, ent, line_id, account, memo), "status": "pending"}, True, company)
 
     @mcp.tool()
-    def match_statement_line(company: str, line_id: int, entry_id: int, ctx: Context) -> dict:
-        """Tie a bank line to an existing entry with the same bank amount."""
+    def match_statement_line(company: str, line_id: int, entry_ids: list[int], ctx: Context) -> dict:
+        """Tie a bank line to existing entries whose bank amounts add up to it, for example one deposit
+        made of several receipts. get_statement lists the unclaimed entries."""
         def fn(con, user, ent):
-            modules.match_line(con, user, ent, line_id, entry_id)
+            modules.match_line(con, user, ent, line_id, entry_ids)
             return {"matched": True}
         return call(ctx, fn, True, company)
 
