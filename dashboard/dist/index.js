@@ -154,7 +154,7 @@
     btn.onclick = function () {
       out.innerHTML = '';
       var example = {
-        entity: 'crcapital', tx_date: '2026-12-15', payee: 'Saville Dodgen', by: 'console',
+        entity: 'crcapital', tx_date: '2026-12-15', payee: 'Example payee', by: 'console',
         lines: [{ account_id: 8, debit_cents: 1200000, credit_cents: 0, memo: 'Partner capital allocation' },
                 { account_id: 24, debit_cents: 0, credit_cents: 1200000, memo: 'Partner capital allocation' }]
       };

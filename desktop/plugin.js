@@ -13,7 +13,15 @@
 import * as sdk from '@hermes/plugin-sdk'
 import { ROUTES_AREA, PALETTE_AREA, SIDEBAR_NAV_AREA, host, Button, ErrorState } from '@hermes/plugin-sdk'
 import { useState, useEffect, useCallback } from 'react'
-import { jsx, jsxs, Fragment } from 'react/jsx-runtime'
+import { jsx as _jsx, jsxs, Fragment } from 'react/jsx-runtime'
+
+// react/jsx-runtime takes the KEY as its third argument, not children. This
+// wrapper lets call sites pass children there; without it every label is blank.
+function jsx(type, props, children) {
+  const { key, ...rest } = props || {}
+  if (children !== undefined) rest.children = children
+  return _jsx(type, rest, key)
+}
 
 const ID = 'headless_books'
 const LABEL = 'Headless Books'
@@ -67,7 +75,7 @@ function ctxRest(path, opts) { return _rest ? _rest(path, opts) : Promise.reject
 
 function AccountsScreen() {
   const { data, error } = useApi('/accounts?entity=crcapital&as_of=2026-12-31')
-  if (error) return jsx(ErrorState, { message: error })
+  if (error) return jsx(ErrorState, { title: 'Could not load data', description: error })
   if (!data) return jsx('div', { className: 'hb-note' }, 'Loading chart of accounts…')
   return jsxs(Fragment, { children: [
     jsx('div', { className: 'hb-note' }, data.source + ' · ' + data.count + ' accounts · ' + data.note),
@@ -79,7 +87,7 @@ function AccountsScreen() {
 
 function RegisterScreen() {
   const { data, error } = useApi('/register?bank_account_id=1&period=2026-08')
-  if (error) return jsx(ErrorState, { message: error })
+  if (error) return jsx(ErrorState, { title: 'Could not load data', description: error })
   if (!data) return jsx('div', { className: 'hb-note' }, 'Loading bank register…')
   return jsxs(Fragment, { children: [
     jsx('div', { className: 'hb-note' }, 'opening ' + data.opening + ' · closing ' + data.closing + (data.statement_note ? ' · ' + data.statement_note : '')),
@@ -92,7 +100,7 @@ function RegisterScreen() {
 
 function ReconScreen() {
   const { data, error } = useApi('/reconciliation?entity=crcapital&period=2026-08')
-  if (error) return jsx(ErrorState, { message: error })
+  if (error) return jsx(ErrorState, { title: 'Could not load data', description: error })
   if (!data) return jsx('div', { className: 'hb-note' }, 'Loading reconciliation…')
   return jsxs(Fragment, { children: [
     jsx('div', { className: 'hb-note' }, 'what checked: ' + data.what_checked),
@@ -113,7 +121,7 @@ function ReconScreen() {
 
 function ReportsScreen() {
   const { data, error } = useApi('/checks?entity=crcapital&period=2026-11')
-  if (error) return jsx(ErrorState, { message: error })
+  if (error) return jsx(ErrorState, { title: 'Could not load data', description: error })
   if (!data) return jsx('div', { className: 'hb-note' }, 'Loading checks…')
   return jsxs(Fragment, { children: [
     jsx('div', { className: 'hb-note' }, 'report.py bs/pl/gl/tb/t12 · xlsx default, PDF opt-in · QBO BS ignores report_date'),
@@ -133,7 +141,7 @@ function EntryScreen() {
   const doPreview = useCallback(() => {
     setStatus('')
     ctxRest('/preview', { method: 'POST', body: {
-      entity: 'crcapital', tx_date: '2026-12-15', payee: 'Saville Dodgen', by: 'console',
+      entity: 'crcapital', tx_date: '2026-12-15', payee: 'Example payee', by: 'console',
       lines: [{ account_id: 8, debit_cents: 1200000, credit_cents: 0, memo: 'Partner capital allocation' },
               { account_id: 24, debit_cents: 0, credit_cents: 1200000, memo: 'Partner capital allocation' }]
     }}).then(d => { setPreview(d); setPhrase(d.preview.confirm_phrase) })
