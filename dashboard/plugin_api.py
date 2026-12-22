@@ -14,7 +14,10 @@ never stored or auto-filled by the plugin.
 """
 from typing import Literal
 
+import csv
+import glob
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -1078,3 +1081,669 @@ def rec_check(statement_id: int):
     r = subprocess.run(argv, capture_output=True, text=True, timeout=60,
                        env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
     return {"exit": r.returncode, "output": (r.stdout + r.stderr).strip()}
+
+
+# ---------------------------------------------------------------------------
+# READ: Sales - customers, invoices, aging
+# ---------------------------------------------------------------------------
+@router.get("/sales/customers")
+def sales_customers(entity: str = Query(...), limit: int = Query(200)):
+    con = _con()
+    try:
+        rows = con.execute("""
+            SELECT c.id, c.qbo_id, c.name, c.bill_email,
+                   (SELECT COUNT(*) FROM invoices WHERE customer_id=c.id) AS invoice_count,
+                   COALESCE((SELECT SUM(balance_cents) FROM invoices WHERE customer_id=c.id),0) AS balance_cents
+              FROM customers c
+             WHERE c.entity_id=(SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?)
+               AND c.active=1
+             ORDER BY c.name LIMIT ?
+        """, (entity, entity, limit)).fetchall()
+        return {"entity": entity, "count": len(rows),
+                "customers": [{
+                    "id": r["id"], "qbo_id": r["qbo_id"], "name": r["name"],
+                    "email": r["bill_email"] or "",
+                    "balance_cents": r["balance_cents"] or 0,
+                    "balance": _money(r["balance_cents"] or 0),
+                    "invoice_count": r["invoice_count"],
+                } for r in rows]}
+    finally:
+        con.close()
+
+
+@router.get("/sales/invoices")
+def sales_invoices(entity: str = Query(...), limit: int = Query(50)):
+    con = _con()
+    try:
+        rows = con.execute("""
+            SELECT i.id, i.doc_num, i.tx_date, i.due_date, i.total_cents, i.balance_cents,
+                   i.status, i.email_status, c.name AS customer_name
+              FROM invoices i JOIN customers c ON c.id=i.customer_id
+             WHERE i.entity_id=(SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?)
+             ORDER BY i.tx_date DESC, i.id DESC LIMIT ?
+        """, (entity, entity, limit)).fetchall()
+        return {"entity": entity, "count": len(rows),
+                "invoices": [{
+                    "id": r["id"], "doc_num": r["doc_num"], "tx_date": r["tx_date"],
+                    "due_date": r["due_date"], "total_cents": r["total_cents"],
+                    "balance_cents": r["balance_cents"], "status": r["status"],
+                    "email_status": r["email_status"], "customer_name": r["customer_name"],
+                    "total": _money(r["total_cents"]), "balance": _money(r["balance_cents"]),
+                } for r in rows]}
+    finally:
+        con.close()
+
+
+@router.get("/sales/aging")
+def sales_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
+    """Subprocess ar.py aging (CLI is the source of truth)."""
+    e = None
+    con = _con()
+    try:
+        e = con.execute("SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?",
+                        (entity, entity)).fetchone()
+    finally:
+        con.close()
+    if not e:
+        raise HTTPException(404, f"unknown entity {entity!r}")
+    argv = [sys.executable, f"{LEDGER}/ar.py", "aging",
+            "--entity", str(e["id"]), "--as-of", as_of]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    return {"entity": entity, "as_of": as_of,
+            "exit": r.returncode,
+            "output": (r.stdout + r.stderr).strip()}
+
+
+# ---------------------------------------------------------------------------
+# WRITE: Sales - invoice create (preview -> post via ar.py)
+# ---------------------------------------------------------------------------
+class InvoiceLine(BaseModel):
+    rate_cents: int
+    qty: float
+    account_id: int
+    description: str = ""
+
+
+class InvoiceBody(BaseModel):
+    entity: str
+    customer_id: int
+    date: str
+    due_date: str = ""
+    payee: str = ""
+    memo: str = ""
+    by: str = "console"
+    source: str = "console"
+    lines: list[InvoiceLine]
+
+
+@router.post("/sales/invoice-preview")
+def sales_invoice_preview(body: InvoiceBody):
+    """Build the same preview ar.py invoice create would compute."""
+    if not body.lines:
+        raise HTTPException(422, "at least one line required")
+    con = _con()
+    try:
+        e = con.execute("SELECT id, short_name, legal_name FROM entities "
+                        "WHERE short_name=? OR CAST(id AS TEXT)=?", (body.entity, body.entity)).fetchone()
+        if not e:
+            raise HTTPException(404, f"unknown entity {body.entity!r}")
+        eid = e["id"]
+        cust = con.execute("SELECT id, name FROM customers WHERE id=? AND entity_id=?",
+                          (body.customer_id, eid)).fetchone()
+        if not cust:
+            raise HTTPException(422, f"customer_id {body.customer_id} not in entity {body.entity}")
+        rendered = []
+        total = 0
+        for i, l in enumerate(body.lines, 1):
+            a = con.execute("SELECT id, qbo_id, name FROM accounts WHERE id=? AND entity_id=?",
+                            (l.account_id, eid)).fetchone()
+            if not a:
+                raise HTTPException(422, f"account_id {l.account_id} not in entity {body.entity}")
+            line_amt = int(round(l.rate_cents * l.qty))
+            total += line_amt
+            rendered.append({
+                "line_no": i,
+                "rate_cents": l.rate_cents, "qty": l.qty,
+                "line_amount_cents": line_amt,
+                "account_id": a["id"], "account_qbo_id": a["qbo_id"], "account_name": a["name"],
+                "description": l.description,
+            })
+        payload = {
+            "kind": "invoice", "entity_id": eid, "customer_id": body.customer_id,
+            "date": body.date, "due_date": body.due_date, "payee": body.payee, "memo": body.memo,
+            "by": body.by, "source": body.source, "lines": [l.model_dump() for l in body.lines],
+        }
+        pid = _canonical(payload)
+        # doc_num preview
+        doc_num = _next_doc_num(con, eid)
+        phrase = f"I approve invoice {doc_num} for {_money(total)}."
+        meta = {
+            "preview_id": pid, "kind": "invoice",
+            "entity_id": eid, "entity": e["short_name"], "legal_name": e["legal_name"],
+            "customer_id": body.customer_id, "customer_name": cust["name"],
+            "doc_num": doc_num, "date": body.date, "due_date": body.due_date,
+            "payee": body.payee, "memo": body.memo or f"Invoice {doc_num}",
+            "by": body.by, "source": body.source,
+            "preview_lines": rendered, "total_cents": total,
+            "total": _money(total), "confirm_phrase": phrase, "payload": payload,
+        }
+        _PREVIEWS[pid] = meta
+        return {"preview_id": pid, "preview": meta, "post_enabled": False,
+                "note": "preview only; Post requires preview_id + confirm_phrase + approver"}
+    finally:
+        con.close()
+
+
+@router.post("/sales/invoice-post")
+def sales_invoice_post(preview_id: str, confirm_phrase: str, approver: str,
+                       approver_token: str = ""):
+    meta = _PREVIEWS.get(preview_id)
+    if not meta or meta.get("kind") != "invoice":
+        raise HTTPException(403, "unknown preview_id")
+    if confirm_phrase != meta["confirm_phrase"]:
+        raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
+    if approver == meta["by"] or not approver.strip():
+        raise HTTPException(403, "approver must differ from maker")
+    con = _con()
+    try:
+        big = con.execute(
+            "SELECT COALESCE(MAX(balance_cents),0) FROM invoices WHERE entity_id=?", (meta["entity_id"],)
+        ).fetchone()[0]
+    finally:
+        con.close()
+    if meta["total_cents"] >= _ESCALATION_CENTS:
+        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
+        if not token or approver_token != token:
+            raise HTTPException(403, "ESCALATE TO JIMMY: invoice ≥ $10k; approver token required")
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_invoice"
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    argv = [sys.executable, f"{LEDGER}/ar.py", "invoice", "create",
+            "--entity", str(meta["entity_id"]),
+            "--customer", str(meta["customer_id"]),
+            "--date", meta["date"], "--by", meta["by"], "--source", meta["source"],
+            "--doc", meta["doc_num"]]
+    if meta["payee"]: argv += ["--payee", meta["payee"]]
+    if meta["memo"]: argv += ["--memo", meta["memo"]]
+    if meta["due_date"]: argv += ["--due-date", meta["due_date"]]
+    for l in meta["payload"]["lines"]:
+        argv += ["--line", f'{int(l["rate_cents"])}|{int(l["qty"])}|{l["account_id"]}|{l.get("description","")}']
+    argv += ["--execute"]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    if r.returncode != 0:
+        raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
+    _PREVIEWS.pop(preview_id, None)
+    return {"posted": True, "doc_num": meta["doc_num"], "backup_path": bdir,
+            "ar_py_output": r.stdout.strip()}
+
+
+# ---------------------------------------------------------------------------
+# WRITE: Sales - payment record (preview -> post)
+# ---------------------------------------------------------------------------
+class PaymentBody(BaseModel):
+    entity: str
+    customer_id: int
+    amount_cents: int
+    bank_account_id: int
+    date: str
+    by: str = "console"
+
+
+@router.post("/sales/payment-preview")
+def sales_payment_preview(body: PaymentBody):
+    if body.amount_cents <= 0:
+        raise HTTPException(422, "amount must be positive")
+    con = _con()
+    try:
+        e = con.execute("SELECT id, short_name, legal_name FROM entities "
+                        "WHERE short_name=? OR CAST(id AS TEXT)=?", (body.entity, body.entity)).fetchone()
+        if not e:
+            raise HTTPException(404, f"unknown entity {body.entity!r}")
+        eid = e["id"]
+        cust = con.execute("SELECT id, name FROM customers WHERE id=? AND entity_id=?",
+                          (body.customer_id, eid)).fetchone()
+        if not cust:
+            raise HTTPException(422, f"customer_id {body.customer_id} not in entity {body.entity}")
+        ba = con.execute("SELECT ba.id, ba.account_id, a.name FROM bank_accounts ba "
+                         "JOIN accounts a ON a.id=ba.account_id WHERE ba.id=? AND ba.entity_id=?",
+                         (body.bank_account_id, eid)).fetchone()
+        if not ba:
+            raise HTTPException(422, f"bank_account_id {body.bank_account_id} not in entity {body.entity}")
+        payload = {
+            "kind": "payment", "entity_id": eid, "customer_id": body.customer_id,
+            "amount_cents": body.amount_cents, "bank_account_id": body.bank_account_id,
+            "date": body.date, "by": body.by,
+        }
+        pid = _canonical(payload)
+        phrase = f"I approve payment {_money(body.amount_cents)} from {cust['name']} to {ba['name']}."
+        meta = {
+            "preview_id": pid, "kind": "payment",
+            "entity_id": eid, "entity": e["short_name"], "legal_name": e["legal_name"],
+            "customer_id": body.customer_id, "customer_name": cust["name"],
+            "bank_account_id": body.bank_account_id, "bank_account_name": ba["name"],
+            "amount_cents": body.amount_cents, "amount": _money(body.amount_cents),
+            "date": body.date, "by": body.by,
+            "confirm_phrase": phrase, "payload": payload,
+        }
+        _PREVIEWS[pid] = meta
+        return {"preview_id": pid, "preview": meta, "post_enabled": False,
+                "note": "preview only; Post requires preview_id + confirm_phrase + approver"}
+    finally:
+        con.close()
+
+
+@router.post("/sales/payment-post")
+def sales_payment_post(preview_id: str, confirm_phrase: str, approver: str,
+                       approver_token: str = ""):
+    meta = _PREVIEWS.get(preview_id)
+    if not meta or meta.get("kind") != "payment":
+        raise HTTPException(403, "unknown preview_id")
+    if confirm_phrase != meta["confirm_phrase"]:
+        raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
+    if approver == meta["by"] or not approver.strip():
+        raise HTTPException(403, "approver must differ from maker")
+    if meta["amount_cents"] >= _ESCALATION_CENTS:
+        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
+        if not token or approver_token != token:
+            raise HTTPException(403, "ESCALATE: payment ≥ $10k; approver token required")
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_payment"
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    # ar.py --bank-account expects the GL accounts.id, not bank_accounts.id
+    con = _con()
+    try:
+        gl_acct = con.execute("SELECT account_id FROM bank_accounts WHERE id=?",
+                              (meta["bank_account_id"],)).fetchone()
+    finally:
+        con.close()
+    if not gl_acct:
+        raise HTTPException(422, f"unknown bank_account_id {meta['bank_account_id']}")
+    argv = [sys.executable, f"{LEDGER}/ar.py", "payment", "record",
+            "--entity", str(meta["entity_id"]),
+            "--customer", str(meta["customer_id"]),
+            "--amount", str(meta["amount_cents"]),
+            "--bank-account", str(gl_acct["account_id"]),
+            "--date", meta["date"], "--by", meta["by"], "--execute"]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    if r.returncode != 0:
+        raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
+    _PREVIEWS.pop(preview_id, None)
+    return {"posted": True, "amount_cents": meta["amount_cents"], "backup_path": bdir,
+            "ar_py_output": r.stdout.strip()}
+
+
+# ---------------------------------------------------------------------------
+# READ: Purchases - vendors, bills, aging
+# ---------------------------------------------------------------------------
+@router.get("/purchases/vendors")
+def purchases_vendors(entity: str = Query(...), limit: int = Query(200)):
+    con = _con()
+    try:
+        rows = con.execute("""
+            SELECT v.id, v.qbo_id, v.name, v.bill_email,
+                   (SELECT COUNT(*) FROM bills WHERE vendor_id=v.id) AS bill_count,
+                   COALESCE((SELECT SUM(balance_cents) FROM bills WHERE vendor_id=v.id),0) AS balance_cents
+              FROM vendors v
+             WHERE v.entity_id=(SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?)
+               AND v.active=1
+             ORDER BY v.name LIMIT ?
+        """, (entity, entity, limit)).fetchall()
+        return {"entity": entity, "count": len(rows),
+                "vendors": [{
+                    "id": r["id"], "qbo_id": r["qbo_id"], "name": r["name"],
+                    "email": r["bill_email"] or "",
+                    "balance_cents": r["balance_cents"] or 0,
+                    "balance": _money(r["balance_cents"] or 0),
+                    "bill_count": r["bill_count"],
+                } for r in rows]}
+    finally:
+        con.close()
+
+
+@router.get("/purchases/bills")
+def purchases_bills(entity: str = Query(...), limit: int = Query(50)):
+    con = _con()
+    try:
+        rows = con.execute("""
+            SELECT b.id, b.doc_num, b.tx_date, b.due_date, b.total_cents, b.balance_cents,
+                   b.status, v.name AS vendor_name
+              FROM bills b JOIN vendors v ON v.id=b.vendor_id
+             WHERE b.entity_id=(SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?)
+             ORDER BY b.tx_date DESC, b.id DESC LIMIT ?
+        """, (entity, entity, limit)).fetchall()
+        return {"entity": entity, "count": len(rows),
+                "bills": [{
+                    "id": r["id"], "doc_num": r["doc_num"], "tx_date": r["tx_date"],
+                    "due_date": r["due_date"], "total_cents": r["total_cents"],
+                    "balance_cents": r["balance_cents"], "status": r["status"],
+                    "vendor_name": r["vendor_name"],
+                    "total": _money(r["total_cents"]), "balance": _money(r["balance_cents"]),
+                } for r in rows]}
+    finally:
+        con.close()
+
+
+@router.get("/purchases/aging")
+def purchases_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
+    """AP aging via ar.py (same CLI; AP aging uses bill aging)."""
+    e = None
+    con = _con()
+    try:
+        e = con.execute("SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?",
+                        (entity, entity)).fetchone()
+    finally:
+        con.close()
+    if not e:
+        raise HTTPException(404, f"unknown entity {entity!r}")
+    # AP aging isn't directly in ar.py CLI; build from SQL
+    rows = con2_ro().execute("""
+        SELECT v.name AS vendor_name,
+               SUM(CASE WHEN julianday(?) - julianday(b.due_date) <= 0 THEN b.balance_cents ELSE 0 END) AS current_cents,
+               SUM(CASE WHEN julianday(?) - julianday(b.due_date) BETWEEN 1 AND 30 THEN b.balance_cents ELSE 0 END) AS d1_30_cents,
+               SUM(CASE WHEN julianday(?) - julianday(b.due_date) BETWEEN 31 AND 60 THEN b.balance_cents ELSE 0 END) AS d31_60_cents,
+               SUM(CASE WHEN julianday(?) - julianday(b.due_date) BETWEEN 61 AND 90 THEN b.balance_cents ELSE 0 END) AS d61_90_cents,
+               SUM(CASE WHEN julianday(?) - julianday(b.due_date) > 90 THEN b.balance_cents ELSE 0 END) AS over90_cents,
+               SUM(b.balance_cents) AS total_cents
+          FROM bills b JOIN vendors v ON v.id=b.vendor_id
+         WHERE b.entity_id=? AND b.balance_cents > 0 AND b.status='open'
+         GROUP BY v.id ORDER BY total_cents DESC
+    """, (as_of, as_of, as_of, as_of, as_of, e["id"])).fetchall()
+    return {"entity": entity, "as_of": as_of, "count": len(rows),
+            "vendors": [{
+                "vendor_name": r["vendor_name"],
+                "current_cents": r["current_cents"] or 0,
+                "d1_30_cents": r["d1_30_cents"] or 0,
+                "d31_60_cents": r["d31_60_cents"] or 0,
+                "d61_90_cents": r["d61_90_cents"] or 0,
+                "over90_cents": r["over90_cents"] or 0,
+                "total_cents": r["total_cents"] or 0,
+                "total": _money(r["total_cents"] or 0),
+            } for r in rows]}
+
+
+def con2_ro():
+    c = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+# ---------------------------------------------------------------------------
+# WRITE: Purchases - bill create (preview -> post)
+# ---------------------------------------------------------------------------
+class BillLine(BaseModel):
+    rate_cents: int
+    qty: float
+    account_id: int
+    description: str = ""
+
+
+class BillBody(BaseModel):
+    entity: str
+    vendor_id: int
+    date: str
+    due_date: str = ""
+    by: str = "console"
+    lines: list[BillLine]
+
+
+@router.post("/purchases/bill-preview")
+def purchases_bill_preview(body: BillBody):
+    if not body.lines:
+        raise HTTPException(422, "at least one line required")
+    con = _con()
+    try:
+        e = con.execute("SELECT id, short_name, legal_name FROM entities "
+                        "WHERE short_name=? OR CAST(id AS TEXT)=?", (body.entity, body.entity)).fetchone()
+        if not e:
+            raise HTTPException(404, f"unknown entity {body.entity!r}")
+        eid = e["id"]
+        v = con.execute("SELECT id, name FROM vendors WHERE id=? AND entity_id=?",
+                        (body.vendor_id, eid)).fetchone()
+        if not v:
+            raise HTTPException(422, f"vendor_id {body.vendor_id} not in entity {body.entity}")
+        rendered = []
+        total = 0
+        for i, l in enumerate(body.lines, 1):
+            a = con.execute("SELECT id, qbo_id, name FROM accounts WHERE id=? AND entity_id=?",
+                            (l.account_id, eid)).fetchone()
+            if not a:
+                raise HTTPException(422, f"account_id {l.account_id} not in entity {body.entity}")
+            line_amt = int(round(l.rate_cents * l.qty))
+            total += line_amt
+            rendered.append({
+                "line_no": i, "rate_cents": l.rate_cents, "qty": l.qty,
+                "line_amount_cents": line_amt,
+                "account_id": a["id"], "account_qbo_id": a["qbo_id"], "account_name": a["name"],
+                "description": l.description,
+            })
+        payload = {
+            "kind": "bill", "entity_id": eid, "vendor_id": body.vendor_id,
+            "date": body.date, "due_date": body.due_date, "by": body.by,
+            "lines": [l.model_dump() for l in body.lines],
+        }
+        pid = _canonical(payload)
+        doc_num = _next_doc_num(con, eid)
+        phrase = f"I approve bill {doc_num} for {_money(total)}."
+        meta = {
+            "preview_id": pid, "kind": "bill",
+            "entity_id": eid, "entity": e["short_name"], "legal_name": e["legal_name"],
+            "vendor_id": body.vendor_id, "vendor_name": v["name"],
+            "doc_num": doc_num, "date": body.date, "due_date": body.due_date,
+            "by": body.by,
+            "preview_lines": rendered, "total_cents": total,
+            "total": _money(total), "confirm_phrase": phrase, "payload": payload,
+        }
+        _PREVIEWS[pid] = meta
+        return {"preview_id": pid, "preview": meta, "post_enabled": False,
+                "note": "preview only; Post requires preview_id + confirm_phrase + approver"}
+    finally:
+        con.close()
+
+
+@router.post("/purchases/bill-post")
+def purchases_bill_post(preview_id: str, confirm_phrase: str, approver: str,
+                        approver_token: str = ""):
+    meta = _PREVIEWS.get(preview_id)
+    if not meta or meta.get("kind") != "bill":
+        raise HTTPException(403, "unknown preview_id")
+    if confirm_phrase != meta["confirm_phrase"]:
+        raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
+    if approver == meta["by"] or not approver.strip():
+        raise HTTPException(403, "approver must differ from maker")
+    if meta["total_cents"] >= _ESCALATION_CENTS:
+        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
+        if not token or approver_token != token:
+            raise HTTPException(403, "ESCALATE: bill ≥ $10k; approver token required")
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_bill"
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    argv = [sys.executable, f"{LEDGER}/ar.py", "bill", "create",
+            "--entity", str(meta["entity_id"]),
+            "--vendor", str(meta["vendor_id"]),
+            "--date", meta["date"], "--by", meta["by"], "--doc", meta["doc_num"]]
+    if meta["due_date"]: argv += ["--due-date", meta["due_date"]]
+    for l in meta["payload"]["lines"]:
+        argv += ["--line", f'{int(l["rate_cents"])}|{int(l["qty"])}|{l["account_id"]}|{l.get("description","")}']
+    argv += ["--execute"]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    if r.returncode != 0:
+        raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
+    _PREVIEWS.pop(preview_id, None)
+    return {"posted": True, "doc_num": meta["doc_num"], "backup_path": bdir,
+            "ar_py_output": r.stdout.strip()}
+
+
+# ---------------------------------------------------------------------------
+# WRITE: Purchases - bill payment (preview -> post)
+# ---------------------------------------------------------------------------
+class BillPaymentBody(BaseModel):
+    entity: str
+    vendor_id: int
+    amount_cents: int
+    bank_account_id: int
+    date: str
+    by: str = "console"
+
+
+@router.post("/purchases/billpayment-preview")
+def purchases_billpayment_preview(body: BillPaymentBody):
+    if body.amount_cents <= 0:
+        raise HTTPException(422, "amount must be positive")
+    con = _con()
+    try:
+        e = con.execute("SELECT id, short_name, legal_name FROM entities "
+                        "WHERE short_name=? OR CAST(id AS TEXT)=?", (body.entity, body.entity)).fetchone()
+        if not e:
+            raise HTTPException(404, f"unknown entity {body.entity!r}")
+        eid = e["id"]
+        v = con.execute("SELECT id, name FROM vendors WHERE id=? AND entity_id=?",
+                        (body.vendor_id, eid)).fetchone()
+        if not v:
+            raise HTTPException(422, f"vendor_id {body.vendor_id} not in entity {body.entity}")
+        ba = con.execute("SELECT ba.id, a.name FROM bank_accounts ba "
+                         "JOIN accounts a ON a.id=ba.account_id WHERE ba.id=? AND ba.entity_id=?",
+                         (body.bank_account_id, eid)).fetchone()
+        if not ba:
+            raise HTTPException(422, f"bank_account_id {body.bank_account_id} not in entity {body.entity}")
+        payload = {
+            "kind": "billpayment", "entity_id": eid, "vendor_id": body.vendor_id,
+            "amount_cents": body.amount_cents, "bank_account_id": body.bank_account_id,
+            "date": body.date, "by": body.by,
+        }
+        pid = _canonical(payload)
+        phrase = f"I approve bill payment {_money(body.amount_cents)} from {ba['name']} to {v['name']}."
+        meta = {
+            "preview_id": pid, "kind": "billpayment",
+            "entity_id": eid, "entity": e["short_name"], "legal_name": e["legal_name"],
+            "vendor_id": body.vendor_id, "vendor_name": v["name"],
+            "bank_account_id": body.bank_account_id, "bank_account_name": ba["name"],
+            "amount_cents": body.amount_cents, "amount": _money(body.amount_cents),
+            "date": body.date, "by": body.by,
+            "confirm_phrase": phrase, "payload": payload,
+        }
+        _PREVIEWS[pid] = meta
+        return {"preview_id": pid, "preview": meta, "post_enabled": False,
+                "note": "preview only; Post requires preview_id + confirm_phrase + approver"}
+    finally:
+        con.close()
+
+
+@router.post("/purchases/billpayment-post")
+def purchases_billpayment_post(preview_id: str, confirm_phrase: str, approver: str,
+                               approver_token: str = ""):
+    meta = _PREVIEWS.get(preview_id)
+    if not meta or meta.get("kind") != "billpayment":
+        raise HTTPException(403, "unknown preview_id")
+    if confirm_phrase != meta["confirm_phrase"]:
+        raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
+    if approver == meta["by"] or not approver.strip():
+        raise HTTPException(403, "approver must differ from maker")
+    if meta["amount_cents"] >= _ESCALATION_CENTS:
+        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
+        if not token or approver_token != token:
+            raise HTTPException(403, "ESCALATE: bill payment ≥ $10k; approver token required")
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_billpayment"
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    con = _con()
+    try:
+        gl_acct = con.execute("SELECT account_id FROM bank_accounts WHERE id=?",
+                              (meta["bank_account_id"],)).fetchone()
+    finally:
+        con.close()
+    if not gl_acct:
+        raise HTTPException(422, f"unknown bank_account_id {meta['bank_account_id']}")
+    argv = [sys.executable, f"{LEDGER}/ar.py", "billpayment", "record",
+            "--entity", str(meta["entity_id"]),
+            "--vendor", str(meta["vendor_id"]),
+            "--amount", str(meta["amount_cents"]),
+            "--bank-account", str(gl_acct["account_id"]),
+            "--date", meta["date"], "--by", meta["by"], "--execute"]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    if r.returncode != 0:
+        raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
+    _PREVIEWS.pop(preview_id, None)
+    return {"posted": True, "amount_cents": meta["amount_cents"], "backup_path": bdir,
+            "ar_py_output": r.stdout.strip()}
+
+
+# ---------------------------------------------------------------------------
+# READ: Reports - run via report.py subprocess
+# ---------------------------------------------------------------------------
+_REPORTS = ["bs", "pl", "gl", "tb", "t12", "cash", "ar-aging", "ap-aging", "checks", "package", "export"]
+
+
+@router.get("/reports")
+def reports_list(entity: str = Query(...), year: int = Query(2026), month: int = Query(11)):
+    """List available reports + run a chosen one. report.py is the source of truth."""
+    return {
+        "entity": entity, "year": year, "month": month,
+        "available": _REPORTS,
+        "default_format": "xlsx",
+        "pdf_opt_in": True,
+        "generator": "report.py (native reportlab/xlsx from headless_books.db)",
+        "note": "QBO BS ignores report_date; as-of from GL movement",
+    }
+
+
+@router.post("/reports/run")
+def reports_run(report: str = Query(...), entity: str = Query(...),
+                year: int = Query(...), month: int = Query(...),
+                format: str = Query("xlsx"), out_name: str = Query("")):
+    """Run report.py to generate a file. Default format=xlsx, default out=tmpfile."""
+    if report not in _REPORTS:
+        raise HTTPException(422, f"unknown report {report!r}")
+    if format not in ("xlsx", "pdf", "both"):
+        raise HTTPException(422, f"format must be xlsx|pdf|both, got {format!r}")
+    con = _con()
+    try:
+        e = con.execute("SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?",
+                        (entity, entity)).fetchone()
+    finally:
+        con.close()
+    if not e:
+        raise HTTPException(404, f"unknown entity {entity!r}")
+    # Default out: a DIRECTORY (report.py treats --out as a folder)
+    if not out_name:
+        out_name = f"/opt/data/deliverables/{entity}/reports/{report}_{year}-{month:02d}"
+    os.makedirs(out_name, exist_ok=True)
+    argv = [sys.executable, f"{LEDGER}/report.py", report,
+            "--entity", entity, "--year", str(year), "--month", str(month),
+            "--format", format, "--out", out_name]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=180,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    files = []
+    # report.py writes "<Company> - <Report> - <Period>.xlsx" inside the out dir
+    for p in sorted(glob.glob(f"{out_name}/*.{format if format!="both" else "xlsx"}")):
+        files.append({"path": p, "size": os.path.getsize(p),
+                      "download_url": f"/api/plugins/headless_books/reports/download?path={p}"})
+    if format == "both":
+        for p in sorted(glob.glob(f"{out_name}/*.pdf")):
+            files.append({"path": p, "size": os.path.getsize(p),
+                          "download_url": f"/api/plugins/headless_books/reports/download?path={p}"})
+    return {"report": report, "entity": entity, "year": year, "month": month, "format": format,
+            "exit": r.returncode,
+            "stdout": r.stdout.strip()[-500:],
+            "stderr": r.stderr.strip()[-500:] if r.returncode != 0 else "",
+            "files": files}
+
+
+@router.get("/reports/download")
+def reports_download(path: str = Query(...)):
+    """Stream a previously-generated report file."""
+    from fastapi.responses import FileResponse
+    if not os.path.exists(path):
+        raise HTTPException(404, f"file not found: {path}")
+    # Safety: only allow files under /opt/data/deliverables/
+    if not os.path.abspath(path).startswith("/opt/data/deliverables/"):
+        raise HTTPException(403, "path outside deliverables/")
+    return FileResponse(path, filename=os.path.basename(path))

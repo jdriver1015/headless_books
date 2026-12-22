@@ -100,6 +100,7 @@
     '.hb-muted{color:var(--muted-foreground);font-size:11px}',
     '.hb-back{display:inline-block;color:var(--accent);cursor:pointer;font-size:12px;margin-bottom:12px;text-decoration:none}',
     '.hb-form-row{margin:6px 0}',
+    '.hb-tabs-inline{display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap}',
   ].join('\n');
   root.appendChild(st);
 
@@ -484,27 +485,367 @@
       });
   }
 
-  // ---- sales / purchases / reports -----------------------------------------
-  function renderStub(main, name) {
+  // ---- sales (AR): customers, invoices, payments, aging, create --------------
+  function renderSales(main) {
     main.innerHTML = '';
-    main.appendChild(el('h2', null, name));
-    main.appendChild(el('div', 'hb-empty',
-      name + ' is on the roadmap. The data layer (ar.py / bill workflows) is already in /opt/data/ledger/ and the ' +
-      'preview→Post gate is wired in this plugin. Tell Coder which screen to build next.'));
+    main.appendChild(el('h2', null, 'Sales'));
+    main.appendChild(el('div', 'hb-muted', 'AR for ' + state.entity + ' · preview->Post via ar.py'));
+    var tabs = el('div', 'hb-tabs-inline');
+    var active = state.subRoute || 'customers';
+    [['customers','Customers'],['invoices','Invoices'],['aging','AR Aging'],['newinvoice','New Invoice'],['newpayment','Record Payment']].forEach(function (n) {
+      var b = el('button', 'hb-btn ' + (active===n[0]?'':'secondary'));
+      b.textContent = n[1];
+      b.onclick = function () { state.subRoute = n[0]; render(); };
+      tabs.appendChild(b);
+    });
+    main.appendChild(tabs);
+    if (active === 'customers') return renderSalesCustomers(main);
+    if (active === 'invoices') return renderSalesInvoices(main);
+    if (active === 'aging') return renderSalesAging(main);
+    if (active === 'newinvoice') return renderSalesNewInvoice(main);
+    if (active === 'newpayment') return renderSalesNewPayment(main);
   }
+  function renderSalesCustomers(main) {
+    api('/sales/customers?entity=' + state.entity + '&limit=200').then(function (d) {
+      var card = el('div', 'hb-card');
+      card.appendChild(el('h3', null, 'Customers (' + d.count + ')'));
+      var t = el('table', 'hb-table');
+      t.innerHTML = '<tr><th>Name</th><th>Email</th><th class="r">Open Balance</th><th class="r">Invoices</th></tr>';
+      d.customers.forEach(function (c) {
+        var tr = el('tr');
+        tr.appendChild(el('td', null, c.name));
+        tr.appendChild(el('td', null, c.email || '-'));
+        tr.appendChild(el('td', 'r', c.balance));
+        tr.appendChild(el('td', 'r', String(c.invoice_count)));
+        t.appendChild(tr);
+      });
+      card.appendChild(t); main.appendChild(card);
+    });
+  }
+  function renderSalesInvoices(main) {
+    api('/sales/invoices?entity=' + state.entity).then(function (d) {
+      var card = el('div', 'hb-card');
+      card.appendChild(el('h3', null, 'Invoices (' + d.count + ')'));
+      if (!d.invoices.length) card.appendChild(el('div', 'hb-empty', 'No invoices yet.'));
+      else {
+        var t = el('table', 'hb-table');
+        t.innerHTML = '<tr><th>Doc</th><th>Date</th><th>Customer</th><th class="r">Total</th><th class="r">Balance</th><th>Status</th><th>Email</th></tr>';
+        d.invoices.forEach(function (i) {
+          var tr = el('tr');
+          tr.appendChild(el('td', null, i.doc_num));
+          tr.appendChild(el('td', null, i.tx_date));
+          tr.appendChild(el('td', null, i.customer_name));
+          tr.appendChild(el('td', 'r', i.total));
+          tr.appendChild(el('td', 'r', i.balance));
+          tr.appendChild(el('td', null, i.status));
+          tr.appendChild(el('td', null, i.email_status));
+          t.appendChild(tr);
+        });
+        card.appendChild(t);
+      }
+      main.appendChild(card);
+    });
+  }
+  function renderSalesAging(main) {
+    api('/sales/aging?entity=' + state.entity + '&as_of=2026-12-31').then(function (d) {
+      var card = el('div', 'hb-card');
+      card.appendChild(el('h3', null, 'AR Aging as of 2026-12-31'));
+      var pre = el('pre'); pre.textContent = d.output || '(no output)';
+      card.appendChild(pre);
+      main.appendChild(card);
+    });
+  }
+  function renderSalesNewInvoice(main) {
+    var card = el('div', 'hb-card');
+    card.appendChild(el('h3', null, 'New Invoice'));
+    Promise.all([api('/sales/customers?entity=' + state.entity + '&limit=200'), api('/accounts?entity=' + state.entity)]).then(function (rs) {
+      var custs = rs[0].customers, accs = rs[1].accounts;
+      var custSel = el('select', 'hb-input');
+      custs.forEach(function (c) { var o=el('option'); o.value=c.id; o.textContent=c.name; custSel.appendChild(o); });
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
+      var rateInp = el('input', 'hb-input'); rateInp.type='number'; rateInp.value='25000';
+      var qtyInp = el('input', 'hb-input'); qtyInp.type='number'; qtyInp.value='1';
+      var accSel = el('select', 'hb-input');
+      accs.filter(function(a){return a.active;}).forEach(function (a) { var o=el('option'); o.value=a.account_id; o.textContent=a.name + ' (' + a.type + ')'; accSel.appendChild(o); });
+      var memoInp = el('input', 'hb-input'); memoInp.placeholder='memo';
+      var btn = el('button', 'hb-btn', 'Preview invoice');
+      btn.onclick = function () {
+        var body = { entity: state.entity, customer_id: parseInt(custSel.value,10), date: dateInp.value, payee: custs.filter(function(c){return c.id==custSel.value;})[0].name, memo: memoInp.value, by: 'console', source: 'console',
+          lines: [{ rate_cents: parseInt(rateInp.value,10), qty: parseFloat(qtyInp.value), account_id: parseInt(accSel.value,10), description: memoInp.value }] };
+        postGeneric('/sales/invoice-preview', '/sales/invoice-post', body, function (p) { return p.preview; });
+      };
+      card.appendChild(el('div', 'hb-form-row', 'Customer: ')); card.appendChild(custSel);
+      card.appendChild(el('div', 'hb-form-row', 'Date: ')); card.appendChild(dateInp);
+      card.appendChild(el('div', 'hb-form-row', 'Income account: ')); card.appendChild(accSel);
+      card.appendChild(el('div', 'hb-form-row', 'Rate (cents): ')); card.appendChild(rateInp);
+      card.appendChild(el('span', null, ' Qty: ')); card.appendChild(qtyInp);
+      card.appendChild(el('div', 'hb-form-row', 'Memo: ')); card.appendChild(memoInp);
+      card.appendChild(btn); main.appendChild(card);
+    });
+  }
+  function renderSalesNewPayment(main) {
+    var card = el('div', 'hb-card');
+    card.appendChild(el('h3', null, 'Record Customer Payment'));
+    Promise.all([api('/sales/customers?entity=' + state.entity + '&limit=200'), api('/bank-accounts?entity=' + state.entity)]).then(function (rs) {
+      var custs = rs[0].customers, bas = rs[1].bank_accounts;
+      var custSel = el('select', 'hb-input');
+      custs.forEach(function (c) { var o=el('option'); o.value=c.id; o.textContent=c.name; custSel.appendChild(o); });
+      var baSel = el('select', 'hb-input');
+      bas.forEach(function (b) { var o=el('option'); o.value=b.id; o.textContent=b.acct_name + ' (' + b.institution + ')'; baSel.appendChild(o); });
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
+      var amtInp = el('input', 'hb-input'); amtInp.type='number'; amtInp.value='50000';
+      var btn = el('button', 'hb-btn', 'Preview payment');
+      btn.onclick = function () {
+        var body = { entity: state.entity, customer_id: parseInt(custSel.value,10), amount_cents: parseInt(amtInp.value,10), bank_account_id: parseInt(baSel.value,10), date: dateInp.value, by: 'console' };
+        postGeneric('/sales/payment-preview', '/sales/payment-post', body, function (p) { return p.preview; });
+      };
+      card.appendChild(el('div', 'hb-form-row', 'Customer: ')); card.appendChild(custSel);
+      card.appendChild(el('div', 'hb-form-row', 'Deposit to bank: ')); card.appendChild(baSel);
+      card.appendChild(el('div', 'hb-form-row', 'Date: ')); card.appendChild(dateInp);
+      card.appendChild(el('div', 'hb-form-row', 'Amount (cents): ')); card.appendChild(amtInp);
+      card.appendChild(btn); main.appendChild(card);
+    });
+  }
+
+  // ---- purchases (AP): vendors, bills, payments, aging, create ------------
+  function renderPurchases(main) {
+    main.innerHTML = '';
+    main.appendChild(el('h2', null, 'Purchases'));
+    main.appendChild(el('div', 'hb-muted', 'AP for ' + state.entity + ' · preview->Post via ar.py'));
+    var tabs = el('div', 'hb-tabs-inline');
+    var active = state.subRoute || 'vendors';
+    [['vendors','Vendors'],['bills','Bills'],['aging','AP Aging'],['newbill','New Bill'],['newpayment','Record Payment']].forEach(function (n) {
+      var b = el('button', 'hb-btn ' + (active===n[0]?'':'secondary'));
+      b.textContent = n[1];
+      b.onclick = function () { state.subRoute = n[0]; render(); };
+      tabs.appendChild(b);
+    });
+    main.appendChild(tabs);
+    if (active === 'vendors') return renderPurchasesVendors(main);
+    if (active === 'bills') return renderPurchasesBills(main);
+    if (active === 'aging') return renderPurchasesAging(main);
+    if (active === 'newbill') return renderPurchasesNewBill(main);
+    if (active === 'newpayment') return renderPurchasesNewPayment(main);
+  }
+  function renderPurchasesVendors(main) {
+    api('/purchases/vendors?entity=' + state.entity + '&limit=200').then(function (d) {
+      var card = el('div', 'hb-card');
+      card.appendChild(el('h3', null, 'Vendors (' + d.count + ')'));
+      var t = el('table', 'hb-table');
+      t.innerHTML = '<tr><th>Name</th><th>Email</th><th class="r">Open Balance</th><th class="r">Bills</th></tr>';
+      d.vendors.forEach(function (v) {
+        var tr = el('tr');
+        tr.appendChild(el('td', null, v.name));
+        tr.appendChild(el('td', null, v.email || '-'));
+        tr.appendChild(el('td', 'r', v.balance));
+        tr.appendChild(el('td', 'r', String(v.bill_count)));
+        t.appendChild(tr);
+      });
+      card.appendChild(t); main.appendChild(card);
+    });
+  }
+  function renderPurchasesBills(main) {
+    api('/purchases/bills?entity=' + state.entity).then(function (d) {
+      var card = el('div', 'hb-card');
+      card.appendChild(el('h3', null, 'Bills (' + d.count + ')'));
+      if (!d.bills.length) card.appendChild(el('div', 'hb-empty', 'No bills yet.'));
+      else {
+        var t = el('table', 'hb-table');
+        t.innerHTML = '<tr><th>Doc</th><th>Date</th><th>Vendor</th><th class="r">Total</th><th class="r">Balance</th><th>Status</th></tr>';
+        d.bills.forEach(function (b) {
+          var tr = el('tr');
+          tr.appendChild(el('td', null, b.doc_num));
+          tr.appendChild(el('td', null, b.tx_date));
+          tr.appendChild(el('td', null, b.vendor_name));
+          tr.appendChild(el('td', 'r', b.total));
+          tr.appendChild(el('td', 'r', b.balance));
+          tr.appendChild(el('td', null, b.status));
+          t.appendChild(tr);
+        });
+        card.appendChild(t);
+      }
+      main.appendChild(card);
+    });
+  }
+  function renderPurchasesAging(main) {
+    api('/purchases/aging?entity=' + state.entity + '&as_of=2026-12-31').then(function (d) {
+      var card = el('div', 'hb-card');
+      card.appendChild(el('h3', null, 'AP Aging as of 2026-12-31 (' + d.count + ' vendors)'));
+      if (!d.vendors.length) card.appendChild(el('div', 'hb-empty', 'No open AP.'));
+      else {
+        var t = el('table', 'hb-table');
+        t.innerHTML = '<tr><th>Vendor</th><th class="r">Current</th><th class="r">1-30</th><th class="r">31-60</th><th class="r">61-90</th><th class="r">90+</th><th class="r">Total</th></tr>';
+        d.vendors.forEach(function (v) {
+          var tr = el('tr');
+          tr.appendChild(el('td', null, v.vendor_name));
+          tr.appendChild(el('td', 'r', money(v.current_cents)));
+          tr.appendChild(el('td', 'r', money(v.d1_30_cents)));
+          tr.appendChild(el('td', 'r', money(v.d31_60_cents)));
+          tr.appendChild(el('td', 'r', money(v.d61_90_cents)));
+          tr.appendChild(el('td', 'r', money(v.over90_cents)));
+          tr.appendChild(el('td', 'r', v.total));
+          t.appendChild(tr);
+        });
+        card.appendChild(t);
+      }
+      main.appendChild(card);
+    });
+  }
+  function renderPurchasesNewBill(main) {
+    var card = el('div', 'hb-card');
+    card.appendChild(el('h3', null, 'New Bill'));
+    Promise.all([api('/purchases/vendors?entity=' + state.entity + '&limit=200'), api('/accounts?entity=' + state.entity)]).then(function (rs) {
+      var vends = rs[0].vendors, accs = rs[1].accounts;
+      var vSel = el('select', 'hb-input');
+      vends.forEach(function (v) { var o=el('option'); o.value=v.id; o.textContent=v.name; vSel.appendChild(o); });
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
+      var dueInp = el('input', 'hb-input'); dueInp.type='date'; dueInp.value='2027-01-15';
+      var rateInp = el('input', 'hb-input'); rateInp.type='number'; rateInp.value='10000';
+      var qtyInp = el('input', 'hb-input'); qtyInp.type='number'; qtyInp.value='1';
+      var accSel = el('select', 'hb-input');
+      accs.filter(function(a){return a.active;}).forEach(function (a) { var o=el('option'); o.value=a.account_id; o.textContent=a.name + ' (' + a.type + ')'; accSel.appendChild(o); });
+      var btn = el('button', 'hb-btn', 'Preview bill');
+      btn.onclick = function () {
+        var body = { entity: state.entity, vendor_id: parseInt(vSel.value,10), date: dateInp.value, due_date: dueInp.value, by: 'console',
+          lines: [{ rate_cents: parseInt(rateInp.value,10), qty: parseFloat(qtyInp.value), account_id: parseInt(accSel.value,10), description: '' }] };
+        postGeneric('/purchases/bill-preview', '/purchases/bill-post', body, function (p) { return p.preview; });
+      };
+      card.appendChild(el('div', 'hb-form-row', 'Vendor: ')); card.appendChild(vSel);
+      card.appendChild(el('div', 'hb-form-row', 'Date: ')); card.appendChild(dateInp);
+      card.appendChild(el('span', null, ' Due: ')); card.appendChild(dueInp);
+      card.appendChild(el('div', 'hb-form-row', 'Expense account: ')); card.appendChild(accSel);
+      card.appendChild(el('div', 'hb-form-row', 'Rate (cents): ')); card.appendChild(rateInp);
+      card.appendChild(el('span', null, ' Qty: ')); card.appendChild(qtyInp);
+      card.appendChild(btn); main.appendChild(card);
+    });
+  }
+  function renderPurchasesNewPayment(main) {
+    var card = el('div', 'hb-card');
+    card.appendChild(el('h3', null, 'Record Bill Payment'));
+    Promise.all([api('/purchases/vendors?entity=' + state.entity + '&limit=200'), api('/bank-accounts?entity=' + state.entity)]).then(function (rs) {
+      var vends = rs[0].vendors, bas = rs[1].bank_accounts;
+      var vSel = el('select', 'hb-input');
+      vends.forEach(function (v) { var o=el('option'); o.value=v.id; o.textContent=v.name; vSel.appendChild(o); });
+      var baSel = el('select', 'hb-input');
+      bas.forEach(function (b) { var o=el('option'); o.value=b.id; o.textContent=b.acct_name + ' (' + b.institution + ')'; baSel.appendChild(o); });
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
+      var amtInp = el('input', 'hb-input'); amtInp.type='number'; amtInp.value='30000';
+      var btn = el('button', 'hb-btn', 'Preview payment');
+      btn.onclick = function () {
+        var body = { entity: state.entity, vendor_id: parseInt(vSel.value,10), amount_cents: parseInt(amtInp.value,10), bank_account_id: parseInt(baSel.value,10), date: dateInp.value, by: 'console' };
+        postGeneric('/purchases/billpayment-preview', '/purchases/billpayment-post', body, function (p) { return p.preview; });
+      };
+      card.appendChild(el('div', 'hb-form-row', 'Vendor: ')); card.appendChild(vSel);
+      card.appendChild(el('div', 'hb-form-row', 'Pay from bank: ')); card.appendChild(baSel);
+      card.appendChild(el('div', 'hb-form-row', 'Date: ')); card.appendChild(dateInp);
+      card.appendChild(el('div', 'hb-form-row', 'Amount (cents): ')); card.appendChild(amtInp);
+      card.appendChild(btn); main.appendChild(card);
+    });
+  }
+
+  // ---- reports --------------------------------------------------------------
   function renderReports(main) {
     main.innerHTML = '';
     main.appendChild(el('h2', null, 'Reports'));
-    main.appendChild(el('div', 'hb-muted', 'Backed by report.py — generates from headless_books.db GL.'));
+    main.appendChild(el('div', 'hb-muted', 'Generates from headless_books.db GL via report.py (native reportlab/xlsx). PDF opt-in.'));
     var grid = el('div', 'hb-kpi-row');
-    ['Balance Sheet','Profit & Loss','General Ledger','Trial Balance','Trailing 12','Cash Statement','AR Aging','AP Aging'].forEach(function (r) {
-      var c = el('div', 'hb-kpi');
-      c.appendChild(el('div', 'k', r));
-      c.appendChild(el('div', 'v', '—'));
-      c.appendChild(el('div', 'hb-muted', 'Run via report.py CLI'));
+    [
+      ['bs','Balance Sheet'],['pl','Profit & Loss'],['gl','General Ledger'],
+      ['tb','Trial Balance'],['t12','Trailing 12'],['cash','Cash Statement'],
+      ['ar-aging','AR Aging'],['ap-aging','AP Aging'],['checks','CHECK rows'],
+      ['package','Monthly package'],['export','Export bundle'],
+    ].forEach(function (r) {
+      var c = el('div', 'hb-kpi hb-account-card');
+      c.appendChild(el('div', 'k', r[1]));
+      c.appendChild(el('div', 'v', '-'));
+      c.appendChild(el('div', 'hb-muted', 'report.py ' + r[0]));
+      c.onclick = function () { state.reportChoice = r[0]; renderReportRun(main, r[0], r[1]); };
       grid.appendChild(c);
     });
     main.appendChild(grid);
+    if (state.reportChoice) renderReportRun(main, state.reportChoice, state.reportChoice.toUpperCase());
+  }
+  function renderReportRun(main, report, label) {
+    var old = document.getElementById('hb-report-out'); if (old) old.remove();
+    var card = el('div', 'hb-card'); card.id = 'hb-report-out';
+    card.appendChild(el('h3', null, label));
+    var yearInp = el('input', 'hb-input'); yearInp.type='number'; yearInp.value = '2026';
+    var monthInp = el('input', 'hb-input'); monthInp.type='number'; monthInp.value = '11';
+    var fmtSel = el('select', 'hb-input');
+    ['xlsx','pdf','both'].forEach(function (f) { var o=el('option'); o.value=f; o.textContent=f; fmtSel.appendChild(o); });
+    var btn = el('button', 'hb-btn', 'Run report');
+    var out = el('div');
+    btn.onclick = function () {
+      out.innerHTML = '<div class="hb-muted">Running...</div>';
+      var q = '?report=' + report + '&entity=' + state.entity + '&year=' + yearInp.value + '&month=' + monthInp.value + '&format=' + fmtSel.value;
+      fetch(API + '/reports/run' + q, {method:'POST'}).then(function (r){ return r.json(); }).then(function (j) {
+        out.innerHTML = '';
+        if (j.exit !== 0) { out.appendChild(el('div', 'hb-empty', 'exit=' + j.exit + (j.stderr ? ' stderr: ' + j.stderr : ''))); return; }
+        if (!j.files || !j.files.length) { out.appendChild(el('div', 'hb-muted', 'No files produced.')); return; }
+        var list = el('div');
+        j.files.forEach(function (f) {
+          var row = el('div', 'hb-form-row');
+          var a = el('a', 'hb-btn secondary'); a.href = f.download_url; a.textContent = 'Download ' + f.path.split('/').pop() + ' (' + (f.size/1024).toFixed(1) + ' KB)';
+          a.onclick = function (e) { e.preventDefault(); window.open(f.download_url, '_blank'); };
+          row.appendChild(a);
+          list.appendChild(row);
+        });
+        out.appendChild(list);
+      });
+    };
+    card.appendChild(el('div', 'hb-form-row', 'Year: ')); card.appendChild(yearInp);
+    card.appendChild(el('span', null, ' Month: ')); card.appendChild(monthInp);
+    card.appendChild(el('span', null, ' Format: ')); card.appendChild(fmtSel);
+    card.appendChild(btn);
+    card.appendChild(out);
+    main.appendChild(card);
+  }
+
+  // ---- generic preview->post helper ---------------------------------------
+  function postGeneric(previewPath, postPath, body, extractPreview) {
+    fetch(API + previewPath, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})
+      .then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
+      .then(function (out) {
+        if (out.s >= 400) { showError(JSON.stringify(out.j)); return; }
+        showPreview(out.j, previewPath, postPath);
+      }).catch(function (e) { showError(e.message); });
+  }
+  function showPreview(resp, previewPath, postPath) {
+    var m = document.getElementById('hb-main'); if (!m) return;
+    var p = extractPreview(resp);
+    var wrap = el('div', 'hb-preview');
+    wrap.appendChild(el('h4', null, 'Preview · doc ' + (p.doc_num || '')));
+    if (p.preview_lines) {
+      var t = el('table', 'hb-table');
+      t.innerHTML = '<tr><th>Account</th><th class="r">Debit</th><th class="r">Credit</th></tr>';
+      p.preview_lines.forEach(function (l) {
+        var tr = el('tr');
+        tr.appendChild(el('td', null, l.account_name));
+        tr.appendChild(el('td', 'r', l.debit || '-'));
+        tr.appendChild(el('td', 'r', l.credit || '-'));
+        t.appendChild(tr);
+      });
+      wrap.appendChild(t);
+    }
+    if (p.total_cents !== undefined) wrap.appendChild(el('div', null, 'Total: ' + money(p.total_cents)));
+    wrap.appendChild(el('div', null, 'Confirm phrase: "' + p.confirm_phrase + '"'));
+    var ta = el('textarea', 'hb-input'); ta.placeholder='PHASE6_APPROVER_TOKEN (vault)'; ta.value='';
+    var btn = el('button', 'hb-btn', 'Post');
+    var cancel = el('button', 'hb-btn secondary', 'Cancel');
+    cancel.onclick = function () { wrap.remove(); };
+    btn.onclick = function () {
+      var approver = prompt('Approver (not console):'); if (!approver) return;
+      var confirm = prompt('Type exactly: ' + p.confirm_phrase); if (!confirm) return;
+      var q = '?preview_id=' + resp.preview_id + '&confirm_phrase=' + encodeURIComponent(confirm) + '&approver=' + encodeURIComponent(approver) + '&approver_token=' + encodeURIComponent(ta.value);
+      fetch(API + postPath + q, {method:'POST'}).then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
+        .then(function (out){
+          if (out.s >= 400) showError(JSON.stringify(out.j));
+          else { showOk('Posted.'); wrap.remove(); render(); }
+        }).catch(function (e){ showError(e.message); });
+    };
+    wrap.appendChild(el('div', null, 'Approver token (if escalated): ')); wrap.appendChild(ta);
+    wrap.appendChild(btn); wrap.appendChild(cancel);
+    m.appendChild(wrap);
   }
 
   // ---- bootstrap ------------------------------------------------------------
@@ -515,8 +856,8 @@
     else if (state.route === 'banking') renderBanking(main);
     else if (state.route === 'statements') renderStatements(main);
     else if (state.route === 'statement') renderStatement(main);
-    else if (state.route === 'sales') renderStub(main, 'Sales');
-    else if (state.route === 'purchases') renderStub(main, 'Purchases');
+    else if (state.route === 'sales') renderSales(main);
+    else if (state.route === 'purchases') renderPurchases(main);
     else if (state.route === 'reports') renderReports(main);
   }
   api('/entities').then(function (d) { state.entityList = d.entities; render(); })
