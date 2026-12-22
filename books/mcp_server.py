@@ -6,7 +6,7 @@ from typing import Any
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import core, db, modules, reports
+from . import core, db, extras, modules, reports
 from .core import BooksError
 
 INSTRUCTIONS = """Headless Books is a double-entry ledger. Amounts you send are dollars (e.g. "1250.00");
@@ -53,7 +53,8 @@ def build_mcp() -> MCPServer:
                    compare: str = "", compare_as_of: str = "", account: str = "", statement: str = "") -> dict:
         """Run a report: trial_balance, balance_sheet, income_statement (compare: prior_period|prior_year),
         monthly_income, cash_flow, general_ledger, journal, ar_aging, ap_aging, bank_reconciliation,
-        unposted, audit_trail. Dates are YYYY-MM-DD; defaults are year to date / today."""
+        unposted, audit_trail, budget_vs_actual, combined_balance_sheet, combined_income_statement (the
+        combined ones cover every company). Dates are YYYY-MM-DD; defaults are year to date / today."""
         params = dict(as_of=as_of, start=start, end=end, compare=compare, compare_as_of=compare_as_of,
                       account=account, statement=statement)
         return call(ctx, lambda con, user, ent: reports.run(con, ent, report, params), company=company)
@@ -76,11 +77,13 @@ def build_mcp() -> MCPServer:
 
     @mcp.tool()
     def create_journal_entry(company: str, date: str, memo: str, lines: list[dict], ctx: Context,
-                             payee: str = "", submit: bool = False) -> dict:
+                             payee: str = "", submit: bool = False, reverse_on: str = "") -> dict:
         """Create a balanced entry. lines: [{"account": "6000", "debit": "125.00"}, {"account": "1000",
-        "credit": "125.00"}]. submit=true sends it to a person for approval; otherwise it stays a draft."""
+        "credit": "125.00"}]. submit=true sends it to a person for approval; otherwise it stays a draft.
+        reverse_on (accruals): once approved, a reversal dated then is queued for approval."""
         def fn(con, user, ent):
-            eid = core.create_entry(con, user, ent, date, memo, lines, payee=payee, submit=submit)
+            eid = core.create_entry(con, user, ent, date, memo, lines, payee=payee, submit=submit,
+                                    reverse_on=reverse_on or None)
             e = core.get_entry(con, user, eid)
             return {"entry_id": eid, "doc_num": e["doc_num"], "status": e["status"], "warnings": e["warnings"],
                     "approvals_required": e["rules"]["approvals_required"]}
@@ -177,5 +180,36 @@ def build_mcp() -> MCPServer:
             modules.match_line(con, user, ent, line_id, entry_id)
             return {"matched": True}
         return call(ctx, fn, True, company)
+
+    @mcp.tool()
+    def list_recurring(company: str, ctx: Context) -> list[dict]:
+        """Recurring entries with their next date and whether they are due."""
+        return call(ctx, lambda con, user, ent: extras.schedules(con, ent), company=company)
+
+    @mcp.tool()
+    def create_recurring(company: str, name: str, memo: str, lines: list[dict], frequency: str, start_date: str,
+                         ctx: Context, end_date: str = "", payee: str = "", reverse: bool = False) -> dict:
+        """Set up a recurring entry. frequency: monthly, quarterly or yearly. reverse=true for accruals
+        that should reverse on the first of the following month."""
+        return call(ctx, lambda con, user, ent: {"id": extras.create_schedule(
+            con, user, ent, name, memo, lines, frequency, start_date, end_date, payee, reverse)}, True, company)
+
+    @mcp.tool()
+    def run_due_recurring(company: str, ctx: Context) -> dict:
+        """Submit every recurring entry that has come due, for a person to approve."""
+        return call(ctx, lambda con, user, ent: extras.run_due(con, user, ent), True, company)
+
+    @mcp.tool()
+    def create_credit_memo(company: str, kind: str, document_id: int, date: str, amount: str, account: str,
+                           ctx: Context, memo: str = "") -> dict:
+        """Submit a credit against one open invoice or bill. kind: invoice or bill. account is the revenue
+        or expense account the credit reduces."""
+        return call(ctx, lambda con, user, ent: {"entry_id": extras.create_credit(
+            con, user, ent, kind, document_id, date, amount, account, memo), "status": "pending"}, True, company)
+
+    @mcp.tool()
+    def apply_bank_rules(company: str, statement_id: int, ctx: Context) -> dict:
+        """Submit entries for statement lines that a saved bank rule covers."""
+        return call(ctx, lambda con, user, ent: extras.apply_rules(con, user, ent, statement_id), True, company)
 
     return mcp

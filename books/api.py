@@ -7,7 +7,7 @@ from fastapi import Body, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import core, db, export, modules, qbo, reports
+from . import core, db, export, extras, modules, qbo, reports
 from .core import BooksError
 from .mcp_server import build_mcp
 
@@ -139,7 +139,8 @@ def create_app():
     def add_entry(code: str, request: Request, body: dict = Body(...)):
         return scoped(request, code, lambda con, user, ent: done(core.create_entry(
             con, user, ent, body.get("date"), body.get("memo"), body.get("lines"), payee=body.get("payee", ""),
-            entry_type="opening" if body.get("opening") else "journal", submit=bool(body.get("submit")))), True)
+            entry_type="opening" if body.get("opening") else "journal", submit=bool(body.get("submit")),
+            reverse_on=body.get("reverse_on") or None)), True)
 
     def owned(con, ent, entry_id):
         if core.entry_row(con, entry_id)["entity_id"] != ent["id"]:
@@ -259,6 +260,69 @@ def create_app():
                 return done(core.reopen_period(con, user, ent, body.get("month"), body.get("reason")))
             raise BooksError("unknown action", 404)
         return scoped(request, code, fn, True)
+
+    # ---- recurring, files, budgets, credits, rules ---------------------------
+    @app.get("/api/e/{code}/schedules")
+    def schedules(code: str, request: Request):
+        return scoped(request, code, lambda con, user, ent: extras.schedules(con, ent))
+
+    @app.post("/api/e/{code}/schedules")
+    def add_schedule(code: str, request: Request, body: dict = Body(...)):
+        return scoped(request, code, lambda con, user, ent: done(extras.create_schedule(
+            con, user, ent, body.get("name"), body.get("memo"), body.get("lines"), body.get("frequency"),
+            body.get("start_date"), body.get("end_date", ""), body.get("payee", ""), body.get("reverse"))), True)
+
+    @app.post("/api/e/{code}/schedules/run")
+    def run_schedules(code: str, request: Request, body: dict = Body(default={})):
+        return scoped(request, code, lambda con, user, ent: extras.run_due(con, user, ent), True)
+
+    @app.post("/api/e/{code}/schedules/{schedule_id}/stop")
+    def stop_schedule(code: str, schedule_id: int, request: Request, body: dict = Body(default={})):
+        return scoped(request, code, lambda con, user, ent: done(
+            extras.stop_schedule(con, user, ent, schedule_id)), True)
+
+    @app.post("/api/e/{code}/entries/{entry_id}/files/add")
+    def add_file(code: str, entry_id: int, request: Request, body: dict = Body(...)):
+        return scoped(request, code, lambda con, user, ent: done(extras.attach(
+            con, user, ent, entry_id, body.get("name"), body.get("data"))), True)
+
+    @app.get("/api/e/{code}/files/{file_id}")
+    def get_file(code: str, file_id: int, request: Request):
+        name, data = scoped(request, code, lambda con, user, ent: extras.download(con, ent, file_id))
+        return Response(data, media_type="application/octet-stream",
+                        headers={"Content-Disposition": f'attachment; filename="{name.encode("ascii", "replace").decode()}"'})
+
+    @app.post("/api/e/{code}/files/{file_id}/remove")
+    def remove_file(code: str, file_id: int, request: Request, body: dict = Body(default={})):
+        return scoped(request, code, lambda con, user, ent: done(extras.detach(con, user, ent, file_id)), True)
+
+    @app.post("/api/e/{code}/budget")
+    def budget(code: str, request: Request, body: dict = Body(...)):
+        return scoped(request, code, lambda con, user, ent: done(extras.set_budget(
+            con, user, ent, body.get("year"), body.get("csv"))), True)
+
+    @app.post("/api/e/{code}/credits")
+    def add_credit(code: str, request: Request, body: dict = Body(...)):
+        return scoped(request, code, lambda con, user, ent: done(extras.create_credit(
+            con, user, ent, body.get("kind"), body.get("document_id"), body.get("date"), body.get("amount"),
+            body.get("account"), body.get("memo", ""))), True)
+
+    @app.get("/api/e/{code}/rules")
+    def rules(code: str, request: Request):
+        return scoped(request, code, lambda con, user, ent: extras.rules(con, ent))
+
+    @app.post("/api/e/{code}/rules")
+    def add_rule(code: str, request: Request, body: dict = Body(...)):
+        return scoped(request, code, lambda con, user, ent: done(extras.add_rule(
+            con, user, ent, body.get("contains"), body.get("account"), body.get("memo", ""))), True)
+
+    @app.post("/api/e/{code}/rules/{rule_id}/delete")
+    def drop_rule(code: str, rule_id: int, request: Request, body: dict = Body(default={})):
+        return scoped(request, code, lambda con, user, ent: done(extras.delete_rule(con, user, ent, rule_id)), True)
+
+    @app.post("/api/e/{code}/statements/{statement_id}/apply-rules")
+    def apply_rules(code: str, statement_id: int, request: Request, body: dict = Body(default={})):
+        return scoped(request, code, lambda con, user, ent: extras.apply_rules(con, user, ent, statement_id), True)
 
     # ---- QuickBooks import ---------------------------------------------------
     @app.get("/api/e/{code}/imports")

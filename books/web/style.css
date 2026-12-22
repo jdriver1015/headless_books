@@ -66,3 +66,4 @@ td input,td select{width:100%}
 @media print{.side,.noprint,.toast{display:none}main{padding:0}.card{border:0;padding:0}body{background:#fff}}
 td.nowrap{white-space:nowrap}
 @media (max-width:760px){.side{flex:1 1 100%;flex-direction:row;flex-wrap:wrap;align-items:center;border-right:0;border-bottom:1px solid var(--line);padding:12px}.side .brand{margin:0 8px 0 0}.side .company{margin:0;flex:1 1 160px}.side a{min-height:34px;padding:0 10px;gap:6px}.who{margin:0;border:0;padding:4px 8px}main{flex-basis:100%;padding:18px 14px}}
+a.file { margin-right: 12px; }

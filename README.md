@@ -60,6 +60,20 @@ Trial balance, balance sheet, income statement (with prior period or prior year)
 flow (indirect), general ledger, journal, A/R and A/P aging, bank reconciliation, unposted entries, audit
 trail. Each shows its tie-out checks and exports to Excel, CSV and PDF.
 
+## Month-to-month work
+
+- **Recurring entries:** start a journal entry and choose **Make recurring**. Due entries are submitted when
+  someone presses **Submit due entries** (or an agent runs it); nothing runs on a timer. Whoever submits them is
+  the preparer, so a different person approves.
+- **Accruals:** give an entry a reversal date. Once it posts, the reversal is queued for approval.
+- **Supporting files:** attach up to 10 MB per file to any entry. They can be removed only while it is a draft.
+- **Credits:** **Credit** on an open invoice or bill reduces it without money moving.
+- **Bank rules:** code statement lines by their description. Rules only submit entries, and skip lines that
+  might match something already booked.
+- **Budgets:** by account and month, with a Budget vs Actual report.
+- **Combined statements:** balance sheet and income statement with a column per company. Intercompany
+  balances are not eliminated.
+
 ## Bring a company over from QuickBooks Online
 
 Create the company, then open **QuickBooks import** (approver or admin). Export each report to Excel or CSV,
@@ -93,8 +107,8 @@ batch that another person approves or rejects as a whole. Agents cannot import.
 - Back up with `python -m books backup <new-file>`. Anyone who can write to the database file can get around
   the controls, so restrict access to it.
 - The first statement imported for a bank account assumes earlier activity is within its opening balance.
-- Not built: budgets, recurring entries, attachments, credit memos, sales tax, multiple currencies,
-  consolidation, payment sending (payments are records only).
+- Not built: standalone customer or vendor credits, sales tax, multiple currencies, intercompany
+  eliminations, payment sending (payments are records only).
 
 ## Tests
 

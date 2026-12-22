@@ -15,13 +15,16 @@ NAMES = {
     "monthly_income": "Trailing 12 Months", "cash_flow": "Statement of Cash Flows",
     "general_ledger": "General Ledger", "journal": "Journal", "ar_aging": "A/R Aging",
     "ap_aging": "A/P Aging", "bank_reconciliation": "Bank Reconciliation",
-    "unposted": "Unposted Entries", "audit_trail": "Audit Trail",
+    "unposted": "Unposted Entries", "audit_trail": "Audit Trail", "budget_vs_actual": "Budget vs Actual",
+    "combined_balance_sheet": "Combined Balance Sheet", "combined_income_statement": "Combined Income Statement",
 }
 NEEDS = {
     "trial_balance": ["as_of"], "balance_sheet": ["as_of", "compare_as_of"],
     "income_statement": ["start", "end", "compare"], "monthly_income": ["end"], "cash_flow": ["start", "end"],
     "general_ledger": ["start", "end", "account"], "journal": ["start", "end"], "ar_aging": ["as_of"],
     "ap_aging": ["as_of"], "bank_reconciliation": ["statement"], "unposted": [], "audit_trail": ["start", "end"],
+    "budget_vs_actual": ["start", "end"], "combined_balance_sheet": ["as_of"],
+    "combined_income_statement": ["start", "end"],
 }
 
 
@@ -77,22 +80,31 @@ def trial_balance(con, ent, as_of):
                 checks=[{"label": "Debits equal credits", "ok": dr == cr}])
 
 
+def _snapshot(con, ent, accounts, as_of):
+    """(balances, prior years' earnings, current year earnings) at a date."""
+    bal = _balances(con, ent, end=as_of)
+    prior = _balances(con, ent, end=f"{int(as_of[:4]) - 1}-12-31")
+    income = [a["id"] for a in accounts if a["type"] in ("revenue", "expense")]
+    total_ni = -sum(bal.get(i, 0) for i in income)
+    prior_ni = -sum(prior.get(i, 0) for i in income)
+    return bal, prior_ni, total_ni - prior_ni
+
+
 def balance_sheet(con, ent, as_of, compare_as_of=None):
     dates = [as_of] + ([compare_as_of] if compare_as_of else [])
     accounts = _accounts(con, ent)
-    snaps = []
-    for d in dates:
-        bal = _balances(con, ent, end=d)
-        prior = _balances(con, ent, end=f"{int(d[:4]) - 1}-12-31")
-        income = [a["id"] for a in accounts if a["type"] in ("revenue", "expense")]
-        total_ni = -sum(bal.get(i, 0) for i in income)
-        prior_ni = -sum(prior.get(i, 0) for i in income)
-        snaps.append((bal, prior_ni, total_ni - prior_ni))
     keys = [f"v{i}" for i in range(len(dates))]
+    rows, balanced = _balance_rows(accounts, [_snapshot(con, ent, accounts, d) for d in dates], keys)
+    return dict(subtitle=f"As of {as_of}", rows=rows,
+                columns=[col("name", "Account", "text")] + [col(k, d) for k, d in zip(keys, dates)],
+                checks=[{"label": "Assets equal liabilities plus equity", "ok": balanced}])
+
+
+def _balance_rows(accounts, snaps, keys):
     rows = []
 
     def section(title, types, sign, extra=()):
-        totals = [0] * len(dates)
+        totals = [0] * len(snaps)
         rows.append(row("section", name=title))
         for a in accounts:
             if a["type"] not in types:
@@ -115,9 +127,92 @@ def balance_sheet(con, ent, as_of, compare_as_of=None):
                      [("Prior years' earnings", [s[1] for s in snaps]), ("Current year earnings", [s[2] for s in snaps])])
     both = [a + b for a, b in zip(liabs, equity)]
     rows.append(row("total", name="Total liabilities and equity", **dict(zip(keys, both))))
-    return dict(subtitle=f"As of {as_of}", rows=rows,
-                columns=[col("name", "Account", "text")] + [col(k, d) for k, d in zip(keys, dates)],
-                checks=[{"label": "Assets equal liabilities plus equity", "ok": assets == both}])
+    return rows, assets == both
+
+
+def budget_vs_actual(con, ent, start, end):
+    """Whole months. Variance is favourable when positive: more revenue or less expense than budget."""
+    first, last = start[:7], end[:7]
+    actual = _balances(con, ent, f"{first}-01", f"{last}-31")
+    budget = {r[0]: r[1] for r in con.execute(
+        "SELECT b.account_id, SUM(b.amount_cents) FROM budgets b JOIN accounts a ON a.id=b.account_id"
+        " WHERE a.entity_id=? AND b.month BETWEEN ? AND ? GROUP BY b.account_id", (ent["id"], first, last))}
+    rows, net_a, net_b = [], 0, 0
+    for title, kind, sign in (("Revenue", "revenue", -1), ("Expenses", "expense", 1)):
+        members, total_a, total_b = [], 0, 0
+        for a in _accounts(con, ent):
+            if a["type"] != kind:
+                continue
+            x, y = sign * actual.get(a["id"], 0), budget.get(a["id"], 0)
+            if not x and not y:
+                continue
+            total_a, total_b = total_a + x, total_b + y
+            members.append(row(name=a["name"], account=a["number"], actual=x, budget=y, variance=-sign * (x - y)))
+        rows += [row("section", name=title), *members,
+                 row("subtotal", name=f"Total {title.lower()}", actual=total_a, budget=total_b,
+                     variance=-sign * (total_a - total_b))]
+        net_a, net_b = net_a - sign * total_a, net_b - sign * total_b
+    rows.append(row("total", name="Net income", actual=net_a, budget=net_b, variance=net_a - net_b))
+    return dict(subtitle=f"{first} to {last}. Positive variance is favourable.", rows=rows, checks=[],
+                columns=[col("name", "Account", "text"), col("actual", "Actual"), col("budget", "Budget"),
+                         col("variance", "Variance")])
+
+
+def _combined(con):
+    """Every company's accounts merged on number, name and subtype."""
+    companies = [dict(r) for r in con.execute("SELECT * FROM entities ORDER BY name")]
+    merged, keyed = {}, []
+    for c in companies:
+        mapping = {}
+        for a in _accounts(con, c):
+            k = (a["number"], a["name"].lower(), a["subtype"])
+            merged.setdefault(k, {**a, "id": k, "number": None if not a["number"] else a["number"]})
+            mapping[a["id"]] = k
+        keyed.append(mapping)
+    accounts = [merged[k] for k in sorted(merged)]
+    for a in accounts:
+        a["number"] = None  # a combined line has no single ledger to open
+    return companies, keyed, accounts
+
+
+def _rekey(balances, mapping):
+    return {mapping[i]: v for i, v in balances.items()}
+
+
+def _with_total(sets):
+    total = {}
+    for s in sets:
+        for k, v in s.items():
+            total[k] = total.get(k, 0) + v
+    return sets + [total]
+
+
+def _company_columns(companies):
+    keys = [f"v{i}" for i in range(len(companies) + 1)]
+    return keys, [col("name", "Account", "text")] + [
+        col(k, label) for k, label in zip(keys, [c["name"] for c in companies] + ["Combined"])]
+
+
+def combined_balance_sheet(con, ent, as_of):
+    companies, keyed, accounts = _combined(con)
+    snaps = []
+    for c, mapping in zip(companies, keyed):
+        bal, prior, current = _snapshot(con, c, _accounts(con, c), as_of)
+        snaps.append((_rekey(bal, mapping), prior, current))
+    snaps.append((_with_total([s[0] for s in snaps])[-1], sum(s[1] for s in snaps), sum(s[2] for s in snaps)))
+    keys, columns = _company_columns(companies)
+    rows, balanced = _balance_rows(accounts, snaps, keys)
+    return dict(subtitle=f"As of {as_of}. Intercompany balances are not eliminated.", rows=rows, columns=columns,
+                company="All companies", checks=[{"label": "Assets equal liabilities plus equity", "ok": balanced}])
+
+
+def combined_income_statement(con, ent, start, end):
+    companies, keyed, accounts = _combined(con)
+    sets = [_rekey(_balances(con, c, start, end), m) for c, m in zip(companies, keyed)]
+    keys, columns = _company_columns(companies)
+    return dict(subtitle=f"{start} to {end}. Intercompany activity is not eliminated.",
+                rows=_income_rows(accounts, _with_total(sets), keys), columns=columns, company="All companies",
+                checks=[])
 
 
 def _income_rows(accounts, sets, keys):
@@ -374,4 +469,4 @@ def run(con, ent, name, params: dict) -> dict:
     if args.get("start") and args["start"] > args["end"]:
         raise BooksError("the start date is after the end date")
     out = globals()[name](con, ent, **args)
-    return {"name": name, "title": NAMES[name], "company": ent["name"], **out}
+    return {"name": name, "title": NAMES[name], "company": ent["name"], **out}  # combined reports rename it

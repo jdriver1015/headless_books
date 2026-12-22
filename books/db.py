@@ -97,6 +97,29 @@ CREATE TABLE IF NOT EXISTS batch_entries(
   batch_id INTEGER NOT NULL REFERENCES import_batches(id),
   entry_id INTEGER NOT NULL UNIQUE REFERENCES entries(id));
 
+CREATE TABLE IF NOT EXISTS schedules(
+  id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL REFERENCES entities(id), name TEXT NOT NULL,
+  memo TEXT NOT NULL, payee TEXT NOT NULL DEFAULT '', lines TEXT NOT NULL, frequency TEXT NOT NULL,
+  start_date TEXT NOT NULL, end_date TEXT, reverse INTEGER NOT NULL DEFAULT 0, runs INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS auto_reversals(
+  entry_id INTEGER PRIMARY KEY REFERENCES entries(id), reverse_on TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS attachments(
+  id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL REFERENCES entries(id), name TEXT NOT NULL,
+  size INTEGER NOT NULL, sha256 TEXT NOT NULL, data BLOB NOT NULL,
+  uploaded_by INTEGER NOT NULL REFERENCES users(id), uploaded_at TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS attachment_no_update BEFORE UPDATE ON attachments
+  BEGIN SELECT RAISE(ABORT,'files are never altered'); END;
+CREATE TRIGGER IF NOT EXISTS attachment_no_delete BEFORE DELETE ON attachments
+  WHEN (SELECT status FROM entries WHERE id=OLD.entry_id) <> 'draft'
+  BEGIN SELECT RAISE(ABORT,'files can be removed only from a draft'); END;
+CREATE TABLE IF NOT EXISTS budgets(
+  account_id INTEGER NOT NULL REFERENCES accounts(id), month TEXT NOT NULL, amount_cents INTEGER NOT NULL,
+  PRIMARY KEY(account_id, month));
+CREATE TABLE IF NOT EXISTS bank_rules(
+  id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL REFERENCES entities(id), contains TEXT NOT NULL,
+  account_id INTEGER NOT NULL REFERENCES accounts(id), memo TEXT NOT NULL DEFAULT '');
+
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
   BEGIN SELECT RAISE(ABORT,'the audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit

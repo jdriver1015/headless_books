@@ -373,7 +373,7 @@ def entry_row(con, entry_id) -> dict:
 
 
 def create_entry(con, actor, ent, tx_date, memo, lines, payee="", entry_type="journal",
-                 submit=False, reversal_of=None, allow_control=False) -> int:
+                 submit=False, reversal_of=None, allow_control=False, reverse_on=None) -> int:
     require(actor, "preparer")
     date(tx_date)
     check_open(con, ent["id"], tx_date)
@@ -382,6 +382,8 @@ def create_entry(con, actor, ent, tx_date, memo, lines, payee="", entry_type="jo
     if entry_type == "opening":
         require(actor, "approver")
     parsed = _parse_lines(con, ent, lines, allow_control or entry_type == "opening")
+    if reverse_on and date(reverse_on, "reversal date") <= tx_date:
+        raise BooksError("the automatic reversal must be dated after the entry")
     total = sum(x[1] for x in parsed)
     n = con.execute("SELECT next_doc FROM entities WHERE id=?", (ent["id"],)).fetchone()[0]
     con.execute("UPDATE entities SET next_doc=? WHERE id=?", (n + 1, ent["id"]))
@@ -394,6 +396,8 @@ def create_entry(con, actor, ent, tx_date, memo, lines, payee="", entry_type="jo
                     [(eid, *x) for x in parsed])
     audit(con, actor, ent["id"], "entry.create", f"entry:{n:06d}", total=total, type=entry_type,
           lines=[list(x[:3]) for x in parsed])
+    if reverse_on:
+        con.execute("INSERT INTO auto_reversals VALUES(?,?)", (eid, reverse_on))
     if submit:
         submit_entry(con, actor, eid)
     return eid
@@ -490,6 +494,11 @@ def approve_entry(con, actor, entry_id, confirm, password=None) -> str:
     if e["reversal_of"]:
         con.execute("UPDATE entries SET reversed_by=? WHERE id=?", (entry_id, e["reversal_of"]))
     audit(con, actor, e["entity_id"], "entry.post", f"entry:{e['doc_num']}", total=e["total_cents"])
+    due = con.execute("SELECT reverse_on FROM auto_reversals WHERE entry_id=?", (entry_id,)).fetchone()
+    if due:
+        # The preparer's requested reversal now goes into the queue for approval.
+        maker = dict(con.execute("SELECT * FROM users WHERE id=?", (e["created_by"],)).fetchone())
+        reverse_entry(con, {**maker, "role": "preparer"}, entry_id, due["reverse_on"], "automatic reversal")
     return "posted"
 
 
@@ -559,6 +568,11 @@ def get_entry(con, actor, entry_id) -> dict:
         " ON a.id=l.account_id WHERE l.entry_id=? ORDER BY l.id", (entry_id,))]
     e["entity"] = con.execute("SELECT code FROM entities WHERE id=?", (e["entity_id"],)).fetchone()[0]
     e["warnings"] = warnings_for(con, e)
+    due = con.execute("SELECT reverse_on FROM auto_reversals WHERE entry_id=?", (entry_id,)).fetchone()
+    e["reverse_on"] = due["reverse_on"] if due else None
+    e["attachments"] = [dict(r) for r in con.execute(
+        "SELECT a.id,a.name,a.size,a.sha256,a.uploaded_by,u.name AS uploaded_by_name FROM attachments a"
+        " JOIN users u ON u.id=a.uploaded_by WHERE a.entry_id=? ORDER BY a.id", (entry_id,))]
     e["rules"] = approval_rules(con, e)
     e["approve_block"] = approve_block(con, actor, e)
     e["history"] = [dict(r) for r in con.execute(

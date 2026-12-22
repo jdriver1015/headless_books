@@ -78,6 +78,18 @@ function form(title, fields, action, submit, extra) {
 }
 const accountOptions = (accounts, filter, blank = 'Choose account') => [['', blank], ...accounts.filter((a) => a.active && (!filter || filter(a))).map((a) => [a.number, a.number + '  ' + a.name])];
 
+const encodeFile = (file) => new Promise((done, fail) => { const r = new FileReader(); r.onload = () => done({ name: file.name, data: r.result.split(',')[1] || '' }); r.onerror = () => fail(new Error('Could not read ' + file.name)); r.readAsDataURL(file); });
+function filesCard(e) {
+  const input = h('input', { type: 'file', 'aria-label': 'Add a supporting file', onchange: async () => {
+    if (!input.files[0]) return;
+    await act(async () => co(`/entries/${e.id}/files/add`, await encodeFile(input.files[0])), 'File attached');
+  } });
+  return card(h('h2', null, 'Supporting files'),
+    table([{ label: 'File', render: (a) => h('a', { href: `/api/e/${company}/files/${a.id}` }, a.name) }, { label: 'Added by', key: 'uploaded_by_name' }, { label: 'Size', render: (a) => Math.ceil(a.size / 1024) + ' KB' },
+      { label: '', render: (a) => e.status === 'draft' && a.uploaded_by === me.user.id ? btn('Remove', () => act(() => co(`/files/${a.id}/remove`, {}), 'Removed'), 'small plain') : '' }], e.attachments, { empty: 'No files attached.' }),
+    can('preparer') && e.status !== 'void' && h('div', { class: 'row noprint' }, input));
+}
+
 // ---- sign in and shell -------------------------------------------------------
 function showLogin() {
   const user = field('Username', { autocomplete: 'username' }), pass = field('Password', { type: 'password', autocomplete: 'current-password' });
@@ -94,7 +106,7 @@ async function start() {
   render();
 }
 
-const NAV = [['dashboard', 'Dashboard'], ['approvals', 'Approvals'], ['journal', 'Journal entries'], ['accounts', 'Chart of accounts'], ['banking', 'Banking'], ['sales', 'Sales'], ['purchases', 'Purchases'], ['reports', 'Reports'], ['close', 'Period close'], ['import', 'QuickBooks import'], ['admin', 'Admin']];
+const NAV = [['dashboard', 'Dashboard'], ['approvals', 'Approvals'], ['journal', 'Journal entries'], ['recurring', 'Recurring'], ['accounts', 'Chart of accounts'], ['banking', 'Banking'], ['sales', 'Sales'], ['purchases', 'Purchases'], ['reports', 'Reports'], ['budgets', 'Budgets'], ['close', 'Period close'], ['import', 'QuickBooks import'], ['admin', 'Admin']];
 let renderSeq = 0;
 async function render() {
   if (!me) return;
@@ -167,9 +179,32 @@ const PAGES = {
       e.status === 'pending' && h('div', { class: 'note' }, `Needs ${e.rules.approvals_required} approval(s)` + (e.rules.password_required ? ' with password re-entry.' : '.') + (e.first_approver_name ? ' First approval: ' + e.first_approver_name + '.' : '')),
       card(h('div', { class: 'row' }, pill(e.reversed_by ? 'reversed' : e.status), h('span', null, e.tx_date), h('span', null, e.entry_type), e.payee && h('span', null, e.payee),
         e.reversed_by && h('a', { href: '#/entry/' + e.reversed_by }, 'See reversing entry'), e.reversal_of && h('a', { href: '#/entry/' + e.reversal_of }, 'See original entry'))),
+      e.reverse_on && e.status !== 'posted' && h('div', { class: 'note' }, 'Once posted, a reversal dated ' + e.reverse_on + ' is queued for approval.'),
       card(table([{ label: 'Account', render: (l) => l.number + '  ' + l.name }, { label: 'Line memo', key: 'memo' }, { label: 'Debit', money: true, render: (l) => l.debit_cents ? money(l.debit_cents) : '' }, { label: 'Credit', money: true, render: (l) => l.credit_cents ? money(l.credit_cents) : '' }],
         [...e.lines, { number: '', name: 'Total', debit_cents: e.total_cents, credit_cents: e.total_cents, style: 'total' }])),
+      filesCard(e),
       card(h('h2', null, 'History'), table([{ label: 'When (UTC)', render: (r) => r.at.replace('T', ' ').slice(0, 19) }, { label: 'Who', key: 'username' }, { label: 'Action', key: 'action' }], e.history))];
+  },
+
+  async recurring() {
+    const rows = await co('/schedules');
+    const run = () => act(async () => {
+      const r = await co('/schedules/run', {});
+      if (r.problems.length) toast(r.problems.join('; '), true);
+      else toast(r.created.length ? r.created.length + ' entries submitted for approval' : 'Nothing is due');
+    });
+    return [head('Recurring', 'Due entries are submitted for approval, never posted on their own. To add one, start a new journal entry and choose Make recurring.',
+      can('preparer') && btn('New entry', () => go('#/journal/new'), 'plain'), can('preparer') && rows.some((r) => r.due) && btn('Submit due entries', run)),
+      card(table([{ label: 'Name', key: 'name' }, { label: 'How often', key: 'frequency' }, { label: 'Next date', render: (r) => r.next_date || 'none' }, { label: 'Status', render: (r) => r.due ? pill('due', 'wait') : r.active && r.next_date ? pill('scheduled', 'good') : pill(r.active ? 'finished' : 'stopped', '') }, { label: 'Reverses', render: (r) => r.reverse ? 'next month' : '' }, { label: 'Amount', key: 'amount_cents', money: true },
+        { label: '', render: (r) => r.active && can('preparer') ? btn('Stop', () => act(() => co(`/schedules/${r.id}/stop`, {}), 'Stopped'), 'small plain') : '' }], rows, { empty: 'No recurring entries yet.' }))];
+  },
+
+  async budgets() {
+    const year = field('Year', { value: me.today.slice(0, 4), inputMode: 'numeric' });
+    const text = field('One account per line: number, then an annual amount or twelve monthly amounts', { rows: 10, placeholder: '6000, 24000\n4000, 15000, 15000, 15500, 15500, 16000, 16000, 16500, 16500, 17000, 17000, 17500, 17500' });
+    const save = () => act(() => co('/budget', { year: year.input.value, csv: text.input.value }), 'Budget saved');
+    return [head('Budgets', 'Each account you list replaces its budget for that year', btn('Budget vs actual', () => go('#/reports/budget_vs_actual'), 'plain')),
+      can('approver') ? card(year.node, text.node, h('div', { class: 'row' }, btn('Save budget', save))) : card(h('div', { class: 'empty' }, 'Setting a budget needs the approver role.'))];
   },
 
   async accounts() {
@@ -183,7 +218,8 @@ const PAGES = {
   },
 
   async banking() {
-    const [b, accounts] = await Promise.all([co('/banking'), co('/accounts')]);
+    const [b, accounts, rules] = await Promise.all([co('/banking'), co('/accounts'), co('/rules')]);
+    const addRule = () => form('New bank rule', [['contains', 'When the description contains'], ['account', 'Code it to', {}, accountOptions(accounts, (a) => !a.subtype.startsWith('accounts_'))], ['memo', 'Memo (optional)']], 'Add rule', (v) => co('/rules', v));
     const addBank = () => form('Set up a bank account', [['account', 'Ledger account', {}, accountOptions(accounts, (a) => a.subtype === 'bank')], ['institution', 'Bank'], ['mask', 'Last four digits', { maxLength: 4 }]], 'Add', (v) => co('/bank-accounts', v));
     const importer = () => {
       const file = h('input', { type: 'file', accept: '.csv,text/csv' });
@@ -194,7 +230,9 @@ const PAGES = {
     };
     return [head('Banking', 'Import, match and reconcile', can('approver') && btn('Add bank account', addBank, 'plain'), can('preparer') && b.accounts.length && btn('Import statement', importer)),
       h('div', { class: 'kpis' }, b.accounts.map((a) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, a.institution + ' ' + a.mask), h('div', { class: 'v' }, money(a.balance_cents)), h('div', { class: 'muted' }, a.number + ' ' + a.name + ', book balance')))),
-      card(h('h2', null, 'Statements'), table([{ label: 'Account', key: 'account' }, { label: 'Period', render: (s) => s.period_start + ' to ' + s.period_end }, { label: 'Lines', key: 'line_count' }, { label: 'Without entry', key: 'unmatched' }, { label: 'Status', render: (s) => s.reconciled_at ? pill('reconciled', 'good') : pill('open', 'wait') }, { label: 'Closing', key: 'closing_cents', money: true }], b.statements, { click: (s) => () => go('#/statement/' + s.id) }))];
+      card(h('h2', null, 'Statements'), table([{ label: 'Account', key: 'account' }, { label: 'Period', render: (s) => s.period_start + ' to ' + s.period_end }, { label: 'Lines', key: 'line_count' }, { label: 'Without entry', key: 'unmatched' }, { label: 'Status', render: (s) => s.reconciled_at ? pill('reconciled', 'good') : pill('open', 'wait') }, { label: 'Closing', key: 'closing_cents', money: true }], b.statements, { click: (s) => () => go('#/statement/' + s.id) })),
+      card(h('div', { class: 'row' }, h('h2', null, 'Bank rules'), can('preparer') && btn('New rule', addRule, 'small plain')),
+        table([{ label: 'Description contains', key: 'contains' }, { label: 'Account', render: (r) => r.number + '  ' + r.name }, { label: 'Memo', key: 'memo' }, { label: '', render: (r) => can('preparer') ? btn('Delete', () => act(() => co(`/rules/${r.id}/delete`, {}), 'Deleted'), 'small plain') : '' }], rules, { empty: 'No rules yet. A rule suggests the account for matching statement lines.' }))];
   },
 
   async statement(id) {
@@ -210,6 +248,7 @@ const PAGES = {
     return [head(r.account + ' statement', `${r.period_start} to ${r.period_end}`,
       btn('Reconciliation report', () => { sessionStorage.setItem('statement', id); go('#/reports/bank_reconciliation'); }, 'plain'),
       !r.reconciled_at && can('approver') && h('button', { class: 'btn', disabled: !r.can_close, onclick: () => act(() => co(`/statements/${id}/close`, {}), 'Reconciled') }, 'Close reconciliation')),
+      open && r.lines.some((l) => !l.entry_id) && h('div', { class: 'row noprint' }, btn('Apply bank rules', () => act(async () => { const out = await co(`/statements/${id}/apply-rules`, {}); toast(`${out.created.length} entries submitted, ${out.left} lines left for you`); }), 'plain')),
       r.reconciled_at && h('div', { class: 'note' }, 'Reconciled ' + r.reconciled_at.slice(0, 10) + '.'),
       h('div', { class: 'kpis' }, [['Statement closing', r.closing_cents], ['Book balance', r.book_cents], ['Outstanding', r.outstanding_cents], ['Difference', r.difference_cents]].map(([k, v]) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, money(v))))),
       card(table([{ label: 'Date', key: 'tx_date' }, { label: 'Description', key: 'description' }, { label: 'Amount', key: 'amount_cents', money: true }, { label: 'Books', render: cell }], r.lines))];
@@ -330,6 +369,8 @@ function approvePanel(e) {
   const confirm = field('Confirmation', { autocomplete: 'off' }), password = field('Your password', { type: 'password', autocomplete: 'current-password' });
   drawer('Approve entry ' + e.doc_num, [e.warnings.map((w) => h('div', { class: 'note warn' }, w)),
     table([{ label: 'Account', render: (l) => l.name }, { label: 'Debit', money: true, render: (l) => l.debit_cents ? money(l.debit_cents) : '' }, { label: 'Credit', money: true, render: (l) => l.credit_cents ? money(l.credit_cents) : '' }], e.lines),
+    e.attachments.length ? h('div', null, 'Supporting files: ', e.attachments.map((a) => h('a', { class: 'file', href: `/api/e/${company}/files/${a.id}` }, a.name))) : h('div', { class: 'note warn' }, 'No supporting file is attached.'),
+    e.reverse_on ? h('div', { class: 'note' }, 'A reversal dated ' + e.reverse_on + ' will be queued for approval.') : null,
     h('div', { class: 'muted' }, 'Type this to confirm:'), h('div', { class: 'phrase' }, e.rules.confirm_phrase), confirm.node, e.rules.password_required ? password.node : null],
   'Approve', async () => {
     const out = await co(`/entries/${e.id}/approve`, { confirm: confirm.input.value, password: password.input.value });
@@ -344,6 +385,7 @@ async function newEntry() {
   const accounts = await co('/accounts');
   const date = field('Date', { type: 'date', value: me.today }), payee = field('Payee (optional)', {}), memo = field('Memo', { grow: true, placeholder: 'Why this entry exists' });
   const opening = h('input', { type: 'checkbox' });
+  const reverseOn = field('Reverse automatically on (optional)', { type: 'date' });
   const body = h('tbody'), totals = h('div', { class: 'note' });
   const lines = [];
   const cents = (v) => Math.round(parseFloat(String(v).replace(/[$,]/g, '') || 0) * 100) || 0;
@@ -359,15 +401,18 @@ async function newEntry() {
     body.append(h('tr', null, h('td', null, l.account), h('td', null, l.memo), h('td', null, l.debit), h('td', null, l.credit)));
   };
   addLine(); addLine(); update();
+  const filled = () => lines.filter((l) => l.account.value || l.debit.value || l.credit.value).map((l) => ({ account: l.account.value, memo: l.memo.value, debit: l.debit.value, credit: l.credit.value }));
+  const recur = () => form('Make this a recurring entry', [['name', 'Name'], ['frequency', 'How often', {}, [['monthly', 'Monthly'], ['quarterly', 'Quarterly'], ['yearly', 'Yearly']]], ['start_date', 'First date', { type: 'date', value: date.input.value }], ['end_date', 'Last date (optional)', { type: 'date' }], ['reverse', 'Reverse on the first of the next month', { type: 'checkbox' }]], 'Save',
+    async (v) => { await co('/schedules', { ...v, memo: memo.input.value, payee: payee.input.value, lines: filled() }); toast('Saved under Recurring'); location.hash = '#/recurring'; });
   const save = async (submit) => {
     try {
       const out = await co('/entries', { date: date.input.value, payee: payee.input.value, memo: memo.input.value, submit, opening: opening.checked,
-        lines: lines.filter((l) => l.account.value || l.debit.value || l.credit.value).map((l) => ({ account: l.account.value, memo: l.memo.value, debit: l.debit.value, credit: l.credit.value })) });
+        reverse_on: reverseOn.input.value, lines: filled() });
       toast(submit ? 'Submitted for approval' : 'Draft saved'); go('#/entry/' + out.id);
     } catch (e) { toast(e.message, true); }
   };
-  return [head('New journal entry', 'Posts only after approval. Receivables and payables go through Sales and Purchases.', btn('Save draft', () => save(false), 'plain'), btn('Submit for approval', () => save(true))),
-    h('div', { class: 'card row' }, date.node, payee.node, memo.node, can('approver') && h('label', null, 'Opening balances', opening)),
+  return [head('New journal entry', 'Posts only after approval. Receivables and payables go through Sales and Purchases.', btn('Make recurring', recur, 'plain'), btn('Save draft', () => save(false), 'plain'), btn('Submit for approval', () => save(true))),
+    h('div', { class: 'card row' }, date.node, payee.node, memo.node, reverseOn.node, can('approver') && h('label', null, 'Opening balances', opening)),
     card(h('table', null, h('thead', null, h('tr', null, ['Account', 'Line memo', 'Debit', 'Credit'].map((t) => h('th', null, t)))), body), h('div', { class: 'row' }, btn('Add line', addLine, 'small plain')), totals)];
 }
 
@@ -379,10 +424,12 @@ async function subledger(partyKind, docKind, payKind, title, noun) {
     (v) => co('/documents', { kind: docKind, party: +v.party, number: v.number, date: v.date, due_date: v.due_date, memo: v.memo, lines: [{ account: v.account, amount: v.amount }] }));
   const pay = (d) => form((payKind === 'receipt' ? 'Receive payment for ' : 'Record payment of ') + d.number, [['amount', 'Amount', { value: d.balance_cents / 100, inputMode: 'decimal' }], ['date', 'Date', { type: 'date', value: me.today }], ['bank_account', 'Bank account', {}, accountOptions(accounts, (a) => a.subtype === 'bank', 'Choose bank account')]], 'Submit for approval',
     (v) => co('/payments', { kind: payKind, document_id: d.id, ...v }), h('div', { class: 'muted' }, 'This records the books only. It does not move money.'));
+  const credit = (d) => form('Credit against ' + d.number, [['amount', 'Amount', { value: d.balance_cents / 100, inputMode: 'decimal' }], ['date', 'Date', { type: 'date', value: me.today }], ['account', 'Account the credit reduces', {}, accountOptions(accounts, income)], ['memo', 'Reason']], 'Submit for approval',
+    (v) => co('/credits', { kind: docKind, document_id: d.id, ...v }));
   const openTotal = docs.filter((d) => d.state === 'open').reduce((s, d) => s + d.balance_cents, 0);
   return [head(title, money(openTotal) + ' open', btn('Aging report', () => go('#/reports/' + (docKind === 'invoice' ? 'ar_aging' : 'ap_aging')), 'plain'), can('preparer') && btn('New ' + partyKind, addParty, 'plain'), can('preparer') && parties.length && btn('New ' + docKind, addDoc)),
     card(h('h2', null, noun + 's'), table([{ label: 'Number', key: 'number' }, { label: partyKind, key: 'party' }, { label: 'Date', key: 'doc_date' }, { label: 'Due', key: 'due_date' }, { label: 'Status', render: (d) => pill(d.state === 'open' && d.due_date < me.today ? 'past due' : d.state, d.state === 'open' && d.due_date < me.today ? 'bad' : undefined) }, { label: 'Total', key: 'total_cents', money: true }, { label: 'Balance', key: 'balance_cents', money: true },
-      { label: '', render: (d) => d.state === 'open' && can('preparer') ? h('button', { class: 'btn small plain', onclick: (ev) => { ev.stopPropagation(); pay(d); } }, payKind === 'receipt' ? 'Receive' : 'Pay') : '' }], [...docs].reverse(), { click: (d) => () => go('#/entry/' + d.entry_id) })),
+      { label: '', render: (d) => d.state === 'open' && can('preparer') ? h('div', { class: 'row' }, h('button', { class: 'btn small plain', onclick: (ev) => { ev.stopPropagation(); pay(d); } }, payKind === 'receipt' ? 'Receive' : 'Pay'), h('button', { class: 'btn small plain', onclick: (ev) => { ev.stopPropagation(); credit(d); } }, 'Credit')) : '' }], [...docs].reverse(), { click: (d) => () => go('#/entry/' + d.entry_id) })),
     card(h('h2', null, partyKind[0].toUpperCase() + partyKind.slice(1) + 's'), table([{ label: 'Name', key: 'name' }, { label: 'Email', key: 'email' }], parties))];
 }
 
