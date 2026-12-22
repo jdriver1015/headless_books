@@ -1,2 +1,76 @@
 # headless_books
-Westcreek headless books Hermes plugin (COA / bank register / reconciliation / reports)
+
+A double-entry ledger with approval controls, standard financial reports, a web app and an MCP server.
+
+The repository also still contains the earlier Hermes plugin (`dashboard/`, `desktop/`), which sits on a
+separate ledger and is unchanged by the standalone app.
+
+## Run it
+
+Requires Python 3.11 or later.
+
+    python -m pip install -r requirements.txt
+    python -m books init yourname --company acme --company-name "Acme LLC"
+    python -m books serve
+
+Open http://127.0.0.1:8765/. Add a second person under Admin before entering anything: nobody can approve
+their own entry. To look around with invented data instead, point `BOOKS_DB` at a new file and run
+`python -m books demo` (it prints the sample sign-ins).
+
+The database is `~/.headless_books/books.db` unless `BOOKS_DB` is set.
+
+## Connect an agent over MCP
+
+Create an agent and its key (or use Admin in the web app). The key is shown once.
+
+    python -m books agent assistant              # can prepare and submit
+    python -m books agent reporter --read-only   # can only read
+
+HTTP, while `serve` is running: endpoint `http://127.0.0.1:8765/mcp`, header `Authorization: Bearer <key>`.
+
+    claude mcp add --transport http books http://127.0.0.1:8765/mcp --header "Authorization: Bearer <key>"
+
+Stdio, for clients that start the server themselves:
+
+    {"mcpServers": {"books": {"command": "python", "args": ["-m", "books", "mcp"],
+      "env": {"BOOKS_TOKEN": "<key>", "PYTHONPATH": "/path/to/headless_books"}}}}
+
+Agents can read every report, draft and submit entries, invoices, bills and payments, import statements and
+match bank lines. No MCP tool approves, posts, rejects, closes a period, reconciles or manages users.
+
+## Controls
+
+- Balanced entries only, in integer cents, each with a memo.
+- Draft, then submitted, then approved by a different person. Only approval posts.
+- Approval needs a typed confirmation; from $10,000 also the approver's password; from $100,000 two
+  approvers. Thresholds are per company, and each approver can have a limit.
+- Posted entries cannot be edited or deleted (enforced by database triggers). Corrections are reversals,
+  which need approval too.
+- Receivables and payables accounts change only through invoices, bills and payments.
+- Duplicate vendor invoice numbers and overpayments are blocked; likely duplicate entries are flagged.
+- Bank statements import only if they tie out, and reconciliation closes only at a zero difference, by
+  someone other than the importer.
+- Month close locks the period; only an admin can reopen, with a reason.
+- A hash-chained, append-only audit log (`python -m books verify`).
+- Sign-in lockout after five failures; disabling a user or revoking a key takes effect immediately.
+
+## Reports
+
+Trial balance, balance sheet, income statement (with prior period or prior year), trailing 12 months, cash
+flow (indirect), general ledger, journal, A/R and A/P aging, bank reconciliation, unposted entries, audit
+trail. Each shows its tie-out checks and exports to Excel, CSV and PDF.
+
+## Before using it for real books
+
+- There is no importer for QuickBooks or for the earlier ledger. Balances go in as an "opening balances" entry.
+- It listens on this computer only. To share it, put it behind an HTTPS reverse proxy and set
+  `BOOKS_HOSTS=books.example.com` and `BOOKS_SECURE_COOKIE=1`. There is no multi-factor sign-in.
+- Back up with `python -m books backup <new-file>`. Anyone who can write to the database file can get around
+  the controls, so restrict access to it.
+- The first statement imported for a bank account assumes earlier activity is within its opening balance.
+- Not built: budgets, recurring entries, attachments, credit memos, sales tax, multiple currencies,
+  consolidation, payment sending (payments are records only).
+
+## Tests
+
+    python -m pytest -q

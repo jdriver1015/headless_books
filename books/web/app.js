@@ -1,0 +1,339 @@
+/* Headless Books web app. All text goes in through textContent, never innerHTML. */
+'use strict';
+const app = document.getElementById('app');
+let me = null, company = localStorage.getItem('company');
+
+function h(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else if (k === 'class') node.className = v;
+    else if (k in node && k !== 'list') node[k] = v;
+    else node.setAttribute(k, v);
+  }
+  for (const kid of kids.flat(Infinity)) if (kid !== null && kid !== undefined && kid !== false) node.append(kid.nodeType ? kid : String(kid));
+  return node;
+}
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const money = (c) => c === null || c === undefined ? '' : (c < 0 ? '(' : '') + '$' + (Math.abs(c) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + (c < 0 ? ')' : '');
+const can = (role) => ({ viewer: 0, preparer: 1, approver: 2, admin: 3 })[me.user.role] >= ({ viewer: 0, preparer: 1, approver: 2, admin: 3 })[role];
+const go = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
+const lastMonthEnd = () => { const d = new Date(me.today + 'T00:00:00Z'); d.setUTCDate(0); return d.toISOString().slice(0, 10); };
+
+function toast(message, bad) {
+  const t = h('div', { class: 'toast' + (bad ? ' bad' : ''), role: 'status' }, message);
+  document.body.append(t);
+  setTimeout(() => t.remove(), bad ? 7000 : 3500);
+}
+async function api(path, body) {
+  const res = await fetch('/api' + path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Books': '1' }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/login') { me = null; showLogin(); }
+  if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed (' + res.status + ')');
+  return data;
+}
+const co = (path, body) => api('/e/' + company + path, body);
+async function act(fn, message) {
+  try { const out = await fn(); if (message) toast(message); render(); return out; } catch (e) { toast(e.message, true); }
+}
+
+// ---- building blocks -------------------------------------------------------
+function head(title, sub, ...actions) {
+  return h('div', { class: 'head' }, h('div', null, h('h1', null, title), sub && h('div', { class: 'sub' }, sub)), h('div', { class: 'row noprint' }, actions));
+}
+const btn = (text, onclick, cls) => h('button', { type: 'button', class: 'btn' + (cls ? ' ' + cls : ''), onclick }, text);
+const card = (...kids) => h('section', { class: 'card' }, kids);
+function table(columns, rows, opts = {}) {
+  if (!rows.length) return h('div', { class: 'empty' }, opts.empty || 'Nothing here yet.');
+  return h('table', null,
+    h('thead', null, h('tr', null, columns.map((c) => h('th', { class: c.money ? 'r' : null }, c.label)))),
+    h('tbody', null, rows.map((r) => h('tr', { class: (r.style || '') + (opts.click && opts.click(r) ? ' click' : ''), onclick: opts.click && opts.click(r), tabIndex: opts.click && opts.click(r) ? 0 : null, onkeydown: opts.click && opts.click(r) ? (e) => { if (e.key === 'Enter') opts.click(r)(); } : null },
+      columns.map((c) => h('td', { class: c.money ? 'r' : DATE.test(r[c.key]) ? 'nowrap' : null }, c.render ? c.render(r) : c.money ? money(r[c.key]) : (r[c.key] ?? '')))))));
+}
+const STATE = { posted: 'good', paid: 'good', open: 'wait', pending: 'wait', draft: '', void: '', reversed: '' };
+const pill = (text, cls) => h('span', { class: 'pill ' + (cls ?? STATE[text] ?? '') }, text);
+function field(label, props, options) {
+  const input = options ? h('select', props, options.map(([v, t]) => h('option', { value: v }, t))) : h(props.rows ? 'textarea' : 'input', props);
+  if (options && props.value !== undefined) input.value = props.value;
+  return { input, node: h('label', { class: props.grow ? 'grow' : null }, label, input) };
+}
+function drawer(title, content, actionLabel, onAction) {
+  const scrim = h('div', { class: 'scrim' });
+  const close = () => scrim.remove();
+  const error = h('div', { class: 'note bad', role: 'alert', hidden: true });
+  const go_ = btn(actionLabel, async () => {
+    go_.disabled = true; error.hidden = true;
+    try { await onAction(); close(); render(); }
+    catch (e) { error.textContent = e.message; error.hidden = false; go_.disabled = false; }
+  });
+  scrim.append(h('div', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('h1', null, title), content, error, h('div', { class: 'actions' }, btn('Cancel', close, 'plain'), go_)));
+  document.body.append(scrim);
+  scrim.querySelector('input,select,textarea')?.focus();
+}
+/* Small form in a side panel. fields: [name, label, props, options] */
+function form(title, fields, action, submit, extra) {
+  const made = fields.map(([name, label, props, options]) => [name, field(label, props || {}, options)]);
+  drawer(title, [...made.map((m) => m[1].node), extra], action, () => submit(Object.fromEntries(made.map(([n, f]) => [n, f.input.type === 'checkbox' ? f.input.checked : f.input.value]))));
+}
+const accountOptions = (accounts, filter, blank = 'Choose account') => [['', blank], ...accounts.filter((a) => a.active && (!filter || filter(a))).map((a) => [a.number, a.number + '  ' + a.name])];
+
+// ---- sign in and shell -------------------------------------------------------
+function showLogin() {
+  const user = field('Username', { autocomplete: 'username' }), pass = field('Password', { type: 'password', autocomplete: 'current-password' });
+  const form_ = h('form', { class: 'card login', onsubmit: async (e) => {
+    e.preventDefault();
+    try { await api('/login', { username: user.input.value, password: pass.input.value }); await start(); } catch (err) { toast(err.message, true); }
+  } }, h('div', { class: 'brand' }, h('span', { class: 'mark' }, 'HB'), 'Headless Books'), user.node, pass.node, h('button', { type: 'submit', class: 'btn' }, 'Sign in'));
+  app.replaceChildren(form_);
+  user.input.focus();
+}
+async function start() {
+  me = await api('/me');
+  if (!me.entities.some((e) => e.code === company)) company = me.entities[0]?.code;
+  render();
+}
+
+const NAV = [['dashboard', 'Dashboard'], ['approvals', 'Approvals'], ['journal', 'Journal entries'], ['accounts', 'Chart of accounts'], ['banking', 'Banking'], ['sales', 'Sales'], ['purchases', 'Purchases'], ['reports', 'Reports'], ['close', 'Period close'], ['admin', 'Admin']];
+let renderSeq = 0;
+async function render() {
+  if (!me) return;
+  const seq = ++renderSeq;
+  const [page = 'dashboard', arg] = location.hash.replace(/^#\/?/, '').split('/');
+  const main = h('main', null);
+  const select = h('select', { onchange: (e) => { company = e.target.value; localStorage.setItem('company', company); me && go('#/dashboard'); } }, me.entities.map((e) => h('option', { value: e.code }, e.name)));
+  select.value = company;
+  const badge = h('span', { class: 'badge', hidden: true });
+  const side = h('nav', { class: 'side', 'aria-label': 'Main' },
+    h('div', { class: 'brand' }, h('span', { class: 'mark' }, 'HB'), 'Headless Books'),
+    h('label', { class: 'company' }, 'Company', select),
+    NAV.filter(([k]) => k !== 'admin' || can('admin')).map(([k, t]) => h('a', { href: '#/' + k, class: (page === k || (page === 'entry' && k === 'journal') || (page === 'statement' && k === 'banking')) ? 'active' : null }, t, k === 'approvals' ? badge : null)),
+    h('div', { class: 'who' }, me.user.name + ' (' + me.user.role + ')', h('br'), h('a', { href: '#', onclick: async (e) => { e.preventDefault(); await api('/logout', {}); me = null; showLogin(); } }, 'Sign out')));
+  main.append(h('div', { class: 'muted' }, 'Loading…'));
+  app.replaceChildren(h('div', { class: 'shell' }, side, main));
+  if (!company) { main.replaceChildren(head('No company yet', 'Add one under Admin.')); if (page !== 'admin') return; }
+  try {
+    if (company) co('/entries?status=pending').then((p) => { badge.textContent = p.length; badge.hidden = !p.length; });
+    const content = await (PAGES[page] || PAGES.dashboard)(arg);
+    if (seq === renderSeq) main.replaceChildren(...[content].flat(Infinity).filter(Boolean));
+  } catch (e) { if (seq === renderSeq) main.replaceChildren(h('div', { class: 'note bad' }, e.message)); }
+}
+
+// ---- pages -------------------------------------------------------------------
+const openEntry = (r) => () => go('#/entry/' + r.id);
+const entryColumns = [{ label: 'Entry', key: 'doc_num' }, { label: 'Date', key: 'tx_date' }, { label: 'Type', key: 'entry_type' }, { label: 'Payee', key: 'payee' }, { label: 'Memo', key: 'memo' }, { label: 'Prepared by', key: 'created_by_name' }, { label: 'Status', render: (r) => pill(r.reversed_by ? 'reversed' : r.first_approver && r.status === 'pending' ? '1 of 2 approvals' : r.status, r.first_approver && r.status === 'pending' ? 'wait' : undefined) }, { label: 'Amount', key: 'total_cents', money: true }];
+
+const PAGES = {
+  async dashboard() {
+    const d = await co('/dashboard');
+    const kpi = (k, v, note, href) => h('a', { class: 'kpi', href }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v), h('div', { class: 'muted' }, note));
+    const todo = [
+      d.pending && [d.pending + ' entries await approval', '#/approvals'], d.drafts && [d.drafts + ' drafts not yet submitted', '#/journal/draft'],
+      d.unreconciled && [d.unreconciled + ' bank statements not reconciled', '#/banking'], d.overdue_bills && [d.overdue_bills + ' bills are past due', '#/purchases'],
+    ].filter(Boolean);
+    return [head('Dashboard', d.closed_through ? 'Books closed through ' + d.closed_through : 'No period closed yet', can('preparer') && btn('New journal entry', () => go('#/journal/new'))),
+      h('div', { class: 'kpis' }, kpi('Cash', money(d.cash_cents), d.banks.length + ' bank accounts', '#/banking'), kpi('Net income, year to date', money(d.net_income_cents), 'Posted entries', '#/reports/income_statement'), kpi('Receivables', money(d.ar_cents), d.ar_count + ' open invoices', '#/sales'), kpi('Payables', money(d.ap_cents), d.ap_count + ' open bills', '#/purchases')),
+      card(h('h2', null, 'Needs attention'), todo.length ? todo.map(([t, href]) => h('div', { class: 'note' }, h('a', { href }, t))) : h('div', { class: 'empty' }, 'All clear.')),
+      card(h('h2', null, 'Recently posted'), table(entryColumns, d.recent, { click: openEntry }))];
+  },
+
+  async approvals() {
+    const rows = await co('/entries?status=pending');
+    return [head('Approvals', 'Entries waiting for someone other than the preparer'), card(table(entryColumns, rows, { click: openEntry, empty: 'Nothing is waiting.' }))];
+  },
+
+  async journal(arg) {
+    if (arg === 'new') return newEntry();
+    const rows = await co('/entries' + (arg ? '?status=' + arg : ''));
+    return [head('Journal entries', 'Every change to the books', can('preparer') && btn('New entry', () => go('#/journal/new'))),
+      h('div', { class: 'row card' }, [['', 'All'], ['draft', 'Drafts'], ['pending', 'Pending'], ['posted', 'Posted'], ['void', 'Void']].map(([k, t]) => btn(t, () => go('#/journal' + (k ? '/' + k : '')), 'small' + ((arg || '') === k ? '' : ' plain')))),
+      card(table(entryColumns, rows, { click: openEntry }))];
+  },
+
+  async entry(id) {
+    const e = await co('/entries/' + id);
+    const actions = [];
+    if (e.status === 'draft' && can('preparer')) actions.push(btn('Submit for approval', () => act(() => co(`/entries/${id}/submit`, {}), 'Submitted')), btn('Void', () => confirmVoid(id), 'plain'));
+    if (e.status === 'pending' && can('approver')) actions.push(btn('Reject', () => form('Reject entry ' + e.doc_num, [['reason', 'Reason', { rows: 3 }]], 'Reject', (v) => co(`/entries/${id}/reject`, v)), 'plain'));
+    if (e.status === 'pending' && !e.approve_block) actions.push(btn('Approve', () => approvePanel(e)));
+    if (e.status === 'posted' && !e.reversed_by && !e.reversal_of && can('preparer')) actions.push(btn('Reverse', () => form('Reverse entry ' + e.doc_num, [['date', 'Reversal date', { type: 'date', value: me.today }], ['reason', 'Reason', { rows: 3 }]], 'Submit reversal', (v) => co(`/entries/${id}/reverse`, v)), 'plain'));
+    return [head('Entry ' + e.doc_num, e.memo, actions),
+      e.reject_reason && h('div', { class: 'note bad' }, 'Rejected: ' + e.reject_reason),
+      e.status === 'pending' && e.approve_block && h('div', { class: 'note' }, 'You cannot approve this: ' + e.approve_block + '.'),
+      e.status !== 'posted' && e.status !== 'void' && e.warnings.map((w) => h('div', { class: 'note warn' }, w)),
+      e.status === 'pending' && h('div', { class: 'note' }, `Needs ${e.rules.approvals_required} approval(s)` + (e.rules.password_required ? ' with password re-entry.' : '.') + (e.first_approver_name ? ' First approval: ' + e.first_approver_name + '.' : '')),
+      card(h('div', { class: 'row' }, pill(e.reversed_by ? 'reversed' : e.status), h('span', null, e.tx_date), h('span', null, e.entry_type), e.payee && h('span', null, e.payee),
+        e.reversed_by && h('a', { href: '#/entry/' + e.reversed_by }, 'See reversing entry'), e.reversal_of && h('a', { href: '#/entry/' + e.reversal_of }, 'See original entry'))),
+      card(table([{ label: 'Account', render: (l) => l.number + '  ' + l.name }, { label: 'Line memo', key: 'memo' }, { label: 'Debit', money: true, render: (l) => l.debit_cents ? money(l.debit_cents) : '' }, { label: 'Credit', money: true, render: (l) => l.credit_cents ? money(l.credit_cents) : '' }],
+        [...e.lines, { number: '', name: 'Total', debit_cents: e.total_cents, credit_cents: e.total_cents, style: 'total' }])),
+      card(h('h2', null, 'History'), table([{ label: 'When (UTC)', render: (r) => r.at.replace('T', ' ').slice(0, 19) }, { label: 'Who', key: 'username' }, { label: 'Action', key: 'action' }], e.history))];
+  },
+
+  async accounts() {
+    const rows = await co('/accounts');
+    const add = () => form('New account', [['number', 'Number'], ['name', 'Name'], ['kind', 'Type', {}, Object.entries(me.subtypes).flatMap(([t, s]) => s.map((x) => [t + ':' + x, t + ': ' + x.replaceAll('_', ' ')]))]], 'Add account',
+      (v) => co('/accounts', { number: v.number, name: v.name, type: v.kind.split(':')[0], subtype: v.kind.split(':')[1] }));
+    return [head('Chart of accounts', 'Select an account to see its ledger', can('approver') && btn('New account', add)),
+      card(table([{ label: 'Number', key: 'number' }, { label: 'Name', key: 'name' }, { label: 'Type', key: 'type' }, { label: 'Detail', render: (a) => a.subtype.replaceAll('_', ' ') },
+        { label: 'Status', render: (a) => can('approver') ? h('button', { class: 'btn small plain', onclick: (ev) => { ev.stopPropagation(); act(() => co(`/accounts/${encodeURIComponent(a.number)}/active`, { active: !a.active })); } }, a.active ? 'Deactivate' : 'Reactivate') : pill(a.active ? 'active' : 'inactive') },
+        { label: 'Balance', money: true, render: (a) => money(['asset', 'expense'].includes(a.type) ? a.balance_cents : -a.balance_cents) }], rows, { click: (a) => () => { sessionStorage.setItem('gl', a.number); go('#/reports/general_ledger'); } }))];
+  },
+
+  async banking() {
+    const [b, accounts] = await Promise.all([co('/banking'), co('/accounts')]);
+    const addBank = () => form('Set up a bank account', [['account', 'Ledger account', {}, accountOptions(accounts, (a) => a.subtype === 'bank')], ['institution', 'Bank'], ['mask', 'Last four digits', { maxLength: 4 }]], 'Add', (v) => co('/bank-accounts', v));
+    const importer = () => {
+      const file = h('input', { type: 'file', accept: '.csv,text/csv' });
+      let text;
+      form('Import a bank statement', [['bank_account_id', 'Bank account', {}, b.accounts.map((a) => [a.id, a.name + ' ' + a.mask])], ['period_start', 'Period start', { type: 'date' }], ['period_end', 'Period end', { type: 'date', value: lastMonthEnd() }], ['opening', 'Opening balance', { inputMode: 'decimal' }], ['closing', 'Closing balance', { inputMode: 'decimal' }], ['csv', 'CSV (Date, Description, Amount)', { rows: 6 }]], 'Import',
+        (v) => co('/statements', { ...v, bank_account_id: +v.bank_account_id, csv: text || v.csv }), h('label', null, 'Or choose a file', file));
+      file.addEventListener('change', async () => { text = await file.files[0]?.text(); });
+    };
+    return [head('Banking', 'Import, match and reconcile', can('approver') && btn('Add bank account', addBank, 'plain'), can('preparer') && b.accounts.length && btn('Import statement', importer)),
+      h('div', { class: 'kpis' }, b.accounts.map((a) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, a.institution + ' ' + a.mask), h('div', { class: 'v' }, money(a.balance_cents)), h('div', { class: 'muted' }, a.number + ' ' + a.name + ', book balance')))),
+      card(h('h2', null, 'Statements'), table([{ label: 'Account', key: 'account' }, { label: 'Period', render: (s) => s.period_start + ' to ' + s.period_end }, { label: 'Lines', key: 'line_count' }, { label: 'Without entry', key: 'unmatched' }, { label: 'Status', render: (s) => s.reconciled_at ? pill('reconciled', 'good') : pill('open', 'wait') }, { label: 'Closing', key: 'closing_cents', money: true }], b.statements, { click: (s) => () => go('#/statement/' + s.id) }))];
+  },
+
+  async statement(id) {
+    const [r, accounts] = await Promise.all([co('/statements/' + id), co('/accounts')]);
+    const open = !r.reconciled_at && can('preparer');
+    const cell = (ln) => {
+      if (ln.entry_id) return h('div', { class: 'row' }, h('a', { href: '#/entry/' + ln.entry_id }, 'Entry ' + ln.doc_num), pill(ln.cleared ? 'cleared' : ln.entry_status, ln.cleared ? 'good' : 'wait'), open && btn('Unmatch', () => act(() => co(`/statement-lines/${ln.id}/match`, { entry_id: null })), 'small plain'));
+      if (!open) return pill('no entry', 'bad');
+      if (ln.candidates.length) return h('div', { class: 'row' }, ln.candidates.map((c) => btn(`Match ${c.doc_num} (${c.tx_date})`, () => act(() => co(`/statement-lines/${ln.id}/match`, { entry_id: c.id }), 'Matched'), 'small plain')));
+      const select = h('select', { 'aria-label': 'Account for ' + ln.description }, accountOptions(accounts, (a) => a.number !== r.number && !a.subtype.startsWith('accounts_')).map(([v, t]) => h('option', { value: v }, t)));
+      return h('div', { class: 'row' }, select, btn('Submit', () => act(() => co(`/statement-lines/${ln.id}/categorize`, { account: select.value }), 'Entry submitted for approval'), 'small'));
+    };
+    return [head(r.account + ' statement', `${r.period_start} to ${r.period_end}`,
+      btn('Reconciliation report', () => { sessionStorage.setItem('statement', id); go('#/reports/bank_reconciliation'); }, 'plain'),
+      !r.reconciled_at && can('approver') && h('button', { class: 'btn', disabled: !r.can_close, onclick: () => act(() => co(`/statements/${id}/close`, {}), 'Reconciled') }, 'Close reconciliation')),
+      r.reconciled_at && h('div', { class: 'note' }, 'Reconciled ' + r.reconciled_at.slice(0, 10) + '.'),
+      h('div', { class: 'kpis' }, [['Statement closing', r.closing_cents], ['Book balance', r.book_cents], ['Outstanding', r.outstanding_cents], ['Difference', r.difference_cents]].map(([k, v]) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, money(v))))),
+      card(table([{ label: 'Date', key: 'tx_date' }, { label: 'Description', key: 'description' }, { label: 'Amount', key: 'amount_cents', money: true }, { label: 'Books', render: cell }], r.lines))];
+  },
+
+  sales: () => subledger('customer', 'invoice', 'receipt', 'Sales', 'Invoice'),
+  purchases: () => subledger('vendor', 'bill', 'payment', 'Purchases', 'Bill'),
+
+  async reports(name) {
+    if (!name) return [head('Reports', 'Built from posted entries. Export to Excel, CSV or PDF.'), h('div', { class: 'kpis' }, me.reports.map((r) => h('a', { class: 'kpi', href: '#/reports/' + r.name }, r.title)))];
+    const spec = me.reports.find((r) => r.name === name);
+    if (!spec) return head('Unknown report');
+    const [accounts, banking] = await Promise.all([co('/accounts'), co('/banking')]);
+    const fields = {}, out = h('div');
+    const make = {
+      as_of: () => field('As of', { type: 'date', value: me.today }), compare_as_of: () => field('Compare with (optional)', { type: 'date' }),
+      start: () => field('From', { type: 'date', value: me.today.slice(0, 4) + '-01-01' }), end: () => field('To', { type: 'date', value: me.today }),
+      compare: () => field('Compare', {}, [['', 'None'], ['prior_period', 'Prior period'], ['prior_year', 'Prior year']]),
+      account: () => field('Account', { value: sessionStorage.getItem('gl') || '' }, [['', 'All accounts'], ...accounts.map((a) => [a.number, a.number + '  ' + a.name])]),
+      statement: () => field('Statement', { value: sessionStorage.getItem('statement') || undefined }, banking.statements.map((s) => [s.id, s.account + ', ' + s.period_end])),
+    };
+    spec.params.forEach((p) => { fields[p] = make[p](); });
+    const query = () => new URLSearchParams(Object.entries(fields).map(([k, f]) => [k, f.input.value]).filter((x) => x[1])).toString();
+    const run = async () => {
+      try {
+        const r = await co(`/reports/${name}?${query()}`);
+        out.replaceChildren(card(h('h2', null, r.company + ' · ' + r.title), h('div', { class: 'sub' }, r.subtitle),
+          r.checks.map((c) => h('span', { class: 'pill ' + (c.ok ? 'good' : 'bad') }, (c.ok ? '✓ ' : '✗ ') + c.label)),
+          table(r.columns.map((c) => ({ key: c.key, label: c.label, money: c.type === 'money' })), r.rows, { empty: 'No activity for this selection.', click: (row) => row.entry ? () => go('#/entry/' + row.entry) : row.account && name !== 'general_ledger' ? () => { sessionStorage.setItem('gl', row.account); go('#/reports/general_ledger'); } : null })));
+      } catch (e) { out.replaceChildren(h('div', { class: 'note bad' }, e.message)); }
+    };
+    const download = (fmt) => { location.href = `/api/e/${company}/reports/${name}?format=${fmt}&${query()}`; };
+    await run();
+    return [head(spec.title, null, btn('Excel', () => download('xlsx'), 'plain'), btn('CSV', () => download('csv'), 'plain'), btn('PDF', () => download('pdf'), 'plain'), btn('Print', () => print(), 'plain')),
+      spec.params.length ? h('div', { class: 'card row noprint' }, spec.params.map((p) => fields[p].node), btn('Run', run)) : null, out];
+  },
+
+  async close() {
+    const rows = await co('/periods');
+    const month = field('Month to close', { type: 'month', value: lastMonthEnd().slice(0, 7) });
+    return [head('Period close', 'A closed month accepts no new, changed or reversing entries'),
+      can('approver') && h('div', { class: 'card row' }, month.node, btn('Close month', () => act(() => co('/periods/close', { month: month.input.value }), 'Month closed'))),
+      card(table([{ label: 'Month', key: 'month' }, { label: 'Closed by', key: 'closed_by' }, { label: 'When (UTC)', render: (r) => r.closed_at.replace('T', ' ').slice(0, 19) },
+        { label: '', render: (r) => can('admin') && r === rows[0] ? btn('Reopen', () => form('Reopen ' + r.month, [['reason', 'Reason (recorded in the audit log)', { rows: 3 }]], 'Reopen', (v) => co('/periods/reopen', { month: r.month, ...v })), 'small plain') : '' }], rows, { empty: 'No months closed yet.' }))];
+  },
+
+  async admin() {
+    const d = await api('/users');
+    const current = me.entities.find((e) => e.code === company);
+    const roles = [['viewer', 'Viewer'], ['preparer', 'Preparer'], ['approver', 'Approver'], ['admin', 'Admin']];
+    const addUser = () => form('New user', [['username', 'Username'], ['name', 'Full name'], ['kind', 'Kind', {}, [['human', 'Person'], ['agent', 'AI agent (MCP)']]], ['role', 'Role (agents: viewer or preparer)', { value: 'preparer' }, roles], ['password', 'Password (people only, 10+ characters)', { type: 'password', autocomplete: 'new-password' }], ['limit', 'Approval limit, blank for none', { inputMode: 'decimal' }]], 'Create user', (v) => api('/users', v));
+    const edit = (u) => form('Edit ' + u.username, [['role', 'Role', { value: u.role }, roles], ['limit', 'Approval limit, blank for none', { value: u.limit_cents === null ? '' : u.limit_cents / 100 }], ['active', 'Status', { value: String(u.active) }, [['1', 'Active'], ['0', 'Disabled']]]], 'Save', (v) => api('/users/' + u.id, { role: v.role, limit: v.limit, active: v.active === '1' }));
+    const newKey = async (u) => {
+      try {
+        const { key } = await api(`/users/${u.id}/keys`, { label: 'mcp' });
+        drawer('API key for ' + u.username, [h('div', { class: 'note warn' }, 'Copy it now. It is not shown again.'), h('div', { class: 'phrase' }, key), h('div', { class: 'muted' }, 'MCP endpoint: ' + location.origin + '/mcp  (header Authorization: Bearer <key>)')], 'Done', async () => {});
+      } catch (e) { toast(e.message, true); }
+    };
+    const addCompany = () => form('New company', [['code', 'Short code'], ['name', 'Legal name']], 'Create', async (v) => { await api('/entities', v); me = await api('/me'); company = v.code; });
+    const thresholds = () => form('Approval thresholds', [['review', 'Password re-entry at or above', { value: current.review_cents / 100 }], ['dual', 'Two approvers at or above', { value: current.dual_cents / 100 }]], 'Save', async (v) => { await co('/thresholds', v); me = await api('/me'); });
+    return [head('Admin', 'Users, keys and controls', btn('New company', addCompany, 'plain'), btn('New user', addUser)),
+      current && card(h('div', { class: 'row' }, h('div', null, h('h2', null, 'Controls for ' + current.name), h('div', { class: 'muted' }, `Password re-entry from ${money(current.review_cents)}. Two approvers from ${money(current.dual_cents)}. Preparers never approve their own entries.`)), btn('Change', thresholds, 'small plain'))),
+      card(h('h2', null, 'Users'), table([{ label: 'Username', key: 'username' }, { label: 'Name', key: 'name' }, { label: 'Kind', key: 'kind' }, { label: 'Role', key: 'role' }, { label: 'Status', render: (u) => pill(u.active ? 'active' : 'disabled', u.active ? 'good' : '') }, { label: 'Approval limit', money: true, key: 'limit_cents' },
+        { label: '', render: (u) => h('div', { class: 'row' }, btn('Edit', () => edit(u), 'small plain'), u.kind === 'agent' && btn('New key', () => newKey(u), 'small plain')) }], d.users)),
+      card(h('h2', null, 'Agent API keys'), table([{ label: 'Agent', key: 'username' }, { label: 'Label', key: 'label' }, { label: 'Created (UTC)', render: (k) => k.created_at.replace('T', ' ').slice(0, 19) }, { label: '', render: (k) => btn('Revoke', () => act(() => api(`/keys/${k.id}/revoke`, {}), 'Key revoked'), 'small plain') }], d.keys, { empty: 'No keys issued.' }))];
+  },
+};
+
+function approvePanel(e) {
+  const confirm = field('Confirmation', { autocomplete: 'off' }), password = field('Your password', { type: 'password', autocomplete: 'current-password' });
+  drawer('Approve entry ' + e.doc_num, [e.warnings.map((w) => h('div', { class: 'note warn' }, w)),
+    table([{ label: 'Account', render: (l) => l.name }, { label: 'Debit', money: true, render: (l) => l.debit_cents ? money(l.debit_cents) : '' }, { label: 'Credit', money: true, render: (l) => l.credit_cents ? money(l.credit_cents) : '' }], e.lines),
+    h('div', { class: 'muted' }, 'Type this to confirm:'), h('div', { class: 'phrase' }, e.rules.confirm_phrase), confirm.node, e.rules.password_required ? password.node : null],
+  'Approve', async () => {
+    const out = await co(`/entries/${e.id}/approve`, { confirm: confirm.input.value, password: password.input.value });
+    toast(out.status === 'posted' ? 'Posted ' + e.doc_num : 'First approval recorded; a second approver is needed');
+  });
+}
+function confirmVoid(id) {
+  drawer('Void this draft?', h('div', null, 'It stays in the journal as void and cannot be restored.'), 'Void draft', () => co(`/entries/${id}/void`, {}));
+}
+
+async function newEntry() {
+  const accounts = await co('/accounts');
+  const date = field('Date', { type: 'date', value: me.today }), payee = field('Payee (optional)', {}), memo = field('Memo', { grow: true, placeholder: 'Why this entry exists' });
+  const opening = h('input', { type: 'checkbox' });
+  const body = h('tbody'), totals = h('div', { class: 'note' });
+  const lines = [];
+  const cents = (v) => Math.round(parseFloat(String(v).replace(/[$,]/g, '') || 0) * 100) || 0;
+  const update = () => {
+    const dr = lines.reduce((s, l) => s + cents(l.debit.value), 0), cr = lines.reduce((s, l) => s + cents(l.credit.value), 0);
+    totals.textContent = `Debits ${money(dr)}   Credits ${money(cr)}   ` + (dr === cr && dr ? 'Balanced' : 'Out of balance by ' + money(dr - cr));
+    totals.className = 'note' + (dr === cr && dr ? '' : ' warn');
+  };
+  const addLine = () => {
+    const l = { account: h('select', { 'aria-label': 'Account' }, accountOptions(accounts, (a) => !a.subtype.startsWith('accounts_')).map(([v, t]) => h('option', { value: v }, t))),
+      memo: h('input', { 'aria-label': 'Line memo' }), debit: h('input', { 'aria-label': 'Debit', inputMode: 'decimal', oninput: update }), credit: h('input', { 'aria-label': 'Credit', inputMode: 'decimal', oninput: update }) };
+    lines.push(l);
+    body.append(h('tr', null, h('td', null, l.account), h('td', null, l.memo), h('td', null, l.debit), h('td', null, l.credit)));
+  };
+  addLine(); addLine(); update();
+  const save = async (submit) => {
+    try {
+      const out = await co('/entries', { date: date.input.value, payee: payee.input.value, memo: memo.input.value, submit, opening: opening.checked,
+        lines: lines.filter((l) => l.account.value || l.debit.value || l.credit.value).map((l) => ({ account: l.account.value, memo: l.memo.value, debit: l.debit.value, credit: l.credit.value })) });
+      toast(submit ? 'Submitted for approval' : 'Draft saved'); go('#/entry/' + out.id);
+    } catch (e) { toast(e.message, true); }
+  };
+  return [head('New journal entry', 'Posts only after approval. Receivables and payables go through Sales and Purchases.', btn('Save draft', () => save(false), 'plain'), btn('Submit for approval', () => save(true))),
+    h('div', { class: 'card row' }, date.node, payee.node, memo.node, can('approver') && h('label', null, 'Opening balances', opening)),
+    card(h('table', null, h('thead', null, h('tr', null, ['Account', 'Line memo', 'Debit', 'Credit'].map((t) => h('th', null, t)))), body), h('div', { class: 'row' }, btn('Add line', addLine, 'small plain')), totals)];
+}
+
+async function subledger(partyKind, docKind, payKind, title, noun) {
+  const [docs, parties, accounts] = await Promise.all([co('/documents?kind=' + docKind), co('/parties?kind=' + partyKind), co('/accounts')]);
+  const addParty = () => form('New ' + partyKind, [['name', 'Name'], ['email', 'Email (optional)', { type: 'email' }]], 'Add', (v) => co('/parties', { kind: partyKind, ...v }));
+  const income = (a) => docKind === 'invoice' ? a.type === 'revenue' : a.type === 'expense' || ['fixed_asset', 'current_asset', 'other_asset'].includes(a.subtype);
+  const addDoc = () => form('New ' + docKind, [['party', partyKind[0].toUpperCase() + partyKind.slice(1), {}, parties.map((p) => [p.id, p.name])], ['number', docKind === 'bill' ? "Vendor's invoice number" : 'Invoice number (blank to assign)'], ['date', 'Date', { type: 'date', value: me.today }], ['due_date', 'Due date', { type: 'date', value: me.today }], ['account', docKind === 'bill' ? 'Expense or asset account' : 'Revenue account', {}, accountOptions(accounts, income)], ['amount', 'Amount', { inputMode: 'decimal' }], ['memo', 'Memo (optional)']], 'Submit for approval',
+    (v) => co('/documents', { kind: docKind, party: +v.party, number: v.number, date: v.date, due_date: v.due_date, memo: v.memo, lines: [{ account: v.account, amount: v.amount }] }));
+  const pay = (d) => form((payKind === 'receipt' ? 'Receive payment for ' : 'Record payment of ') + d.number, [['amount', 'Amount', { value: d.balance_cents / 100, inputMode: 'decimal' }], ['date', 'Date', { type: 'date', value: me.today }], ['bank_account', 'Bank account', {}, accountOptions(accounts, (a) => a.subtype === 'bank', 'Choose bank account')]], 'Submit for approval',
+    (v) => co('/payments', { kind: payKind, document_id: d.id, ...v }), h('div', { class: 'muted' }, 'This records the books only. It does not move money.'));
+  const openTotal = docs.filter((d) => d.state === 'open').reduce((s, d) => s + d.balance_cents, 0);
+  return [head(title, money(openTotal) + ' open', btn('Aging report', () => go('#/reports/' + (docKind === 'invoice' ? 'ar_aging' : 'ap_aging')), 'plain'), can('preparer') && btn('New ' + partyKind, addParty, 'plain'), can('preparer') && parties.length && btn('New ' + docKind, addDoc)),
+    card(h('h2', null, noun + 's'), table([{ label: 'Number', key: 'number' }, { label: partyKind, key: 'party' }, { label: 'Date', key: 'doc_date' }, { label: 'Due', key: 'due_date' }, { label: 'Status', render: (d) => pill(d.state === 'open' && d.due_date < me.today ? 'past due' : d.state, d.state === 'open' && d.due_date < me.today ? 'bad' : undefined) }, { label: 'Total', key: 'total_cents', money: true }, { label: 'Balance', key: 'balance_cents', money: true },
+      { label: '', render: (d) => d.state === 'open' && can('preparer') ? h('button', { class: 'btn small plain', onclick: (ev) => { ev.stopPropagation(); pay(d); } }, payKind === 'receipt' ? 'Receive' : 'Pay') : '' }], [...docs].reverse(), { click: (d) => () => go('#/entry/' + d.entry_id) })),
+    card(h('h2', null, partyKind[0].toUpperCase() + partyKind.slice(1) + 's'), table([{ label: 'Name', key: 'name' }, { label: 'Email', key: 'email' }], parties))];
+}
+
+window.addEventListener('hashchange', () => { document.querySelector('.scrim')?.remove(); render(); });
+start().catch(() => showLogin());
