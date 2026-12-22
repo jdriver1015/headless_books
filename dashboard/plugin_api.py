@@ -51,6 +51,13 @@ def _con() -> sqlite3.Connection:
     return con
 
 
+def _run_ledger(argv: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    """Run a ledger CLI against the SAME database this plugin reads. Every
+    subprocess call goes through here so none can fall back to the CLI's default DB."""
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                          env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+
+
 def _money(cents: int) -> str:
     try:
         v = float(cents) / 100.0
@@ -363,6 +370,37 @@ def _escalation_reasons(con, eid: int, lines: list[dict]) -> list[str]:
     return sorted(set(reasons))
 
 
+def _doc_escalation_reasons(con, eid: int, lines: list[dict], total_cents: int) -> list[str]:
+    """Escalation for an invoice/bill: the account rules on every line, plus the
+    amount rule on the document total (lines can each be under the limit)."""
+    reasons = _escalation_reasons(con, eid, [
+        {"account_id": l["account_id"], "credit_cents": 0,
+         "debit_cents": abs(int(round(l["rate_cents"] * l["qty"])))} for l in lines])
+    if abs(total_cents) >= _ESCALATION_CENTS:
+        reasons.append(f"total {_money(total_cents)} >= {_money(_ESCALATION_CENTS)}")
+    return sorted(set(reasons))
+
+
+def _require_escalation_token(reasons: list[str], approver_token: str) -> None:
+    if not reasons:
+        return
+    token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
+    if not token or approver_token != token:
+        raise HTTPException(403, "ESCALATE TO JIMMY: approver token required "
+                                 f"(reasons: {reasons}); not auto-filled")
+
+
+def _doc_line_arg(l: dict) -> str:
+    """ar.py --line value (rate|qty|account|description). qty is passed as a whole
+    number, so a fractional line is sent as 1 x its previewed amount, with the
+    original qty and rate kept in the description."""
+    rate, qty, desc = int(l["rate_cents"]), l["qty"], l.get("description", "")
+    if qty != int(qty):
+        desc = f"{desc} ({qty} x {_money(rate)})".strip()
+        rate, qty = int(round(rate * qty)), 1
+    return f'{rate}|{int(qty)}|{l["account_id"]}|{desc}'
+
+
 def _next_doc_num(con, eid: int) -> str:
     row = con.execute(
         "SELECT COALESCE(MAX(CAST(doc_num AS INTEGER)), 0) FROM journal_entries "
@@ -486,7 +524,7 @@ def post_je(body: PostBody):
     for l in meta["payload"]["lines"]:
         argv += ["--line", f'{l["account_id"]}|{l["debit_cents"]}|{l["credit_cents"]}|{l["memo"]}']
     argv += ["--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    r = _run_ledger(argv, timeout=120)
     if r.returncode != 0:
         raise HTTPException(500, f"post.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
     _PREVIEWS.pop(body.preview_id, None)
@@ -497,16 +535,96 @@ def post_je(body: PostBody):
     }
 
 
+class ReversePreviewBody(BaseModel):
+    je_id: int
+    reason: str
+
+
+class ReverseBody(BaseModel):
+    preview_id: str
+    confirm_phrase: str
+    approver: str
+    approver_token: str = ""
+
+
+def _load_reversible(con, je_id: int) -> tuple[dict, list[dict]]:
+    je = con.execute("""
+        SELECT j.id, j.entity_id, j.doc_num, j.tx_date, j.payee, j.memo, j.status, e.short_name
+          FROM journal_entries j JOIN entities e ON e.id=j.entity_id WHERE j.id=?
+    """, (je_id,)).fetchone()
+    if not je:
+        raise HTTPException(404, f"unknown je_id {je_id}")
+    if je["status"] != "posted":
+        raise HTTPException(409, f"JE {je['doc_num']} is {je['status']}, not posted")
+    if con.execute("SELECT 1 FROM journal_entries WHERE reversal_of_id=?", (je_id,)).fetchone():
+        raise HTTPException(409, f"JE {je['doc_num']} has already been reversed")
+    lines = con.execute("""
+        SELECT l.account_id, a.name AS account_name, l.debit_cents, l.credit_cents, l.memo
+          FROM je_lines l JOIN accounts a ON a.id=l.account_id WHERE l.je_id=? ORDER BY l.id
+    """, (je_id,)).fetchall()
+    return dict(je), [dict(l) for l in lines]
+
+
+@router.post("/reverse-preview")
+def reverse_preview(body: ReversePreviewBody):
+    """Show the reversing entry (debits and credits swapped). NO write."""
+    if not body.reason.strip():
+        raise HTTPException(422, "reason required")
+    con = _con()
+    try:
+        je, lines = _load_reversible(con, body.je_id)
+        esc = _escalation_reasons(con, je["entity_id"], lines)
+    finally:
+        con.close()
+    total = sum(l["debit_cents"] for l in lines)
+    payload = {"kind": "reverse", "je_id": body.je_id, "reason": body.reason}
+    pid = _canonical(payload)
+    meta = {
+        "preview_id": pid, "kind": "reverse", "je_id": body.je_id, "reason": body.reason,
+        "entity_id": je["entity_id"], "entity": je["short_name"],
+        "doc_num": je["doc_num"], "tx_date": je["tx_date"], "payee": je["payee"], "memo": je["memo"],
+        "preview_lines": [{**l, "debit_cents": l["credit_cents"], "credit_cents": l["debit_cents"]}
+                          for l in lines],
+        "total_cents": total, "total": _money(total),
+        "escalation": bool(esc), "escalation_reasons": esc,
+        "confirm_phrase": f"I approve reversing JE {je['doc_num']} for {_money(total)}.",
+        "payload": payload,
+    }
+    _PREVIEWS[pid] = meta
+    return {"preview_id": pid, "preview": meta, "post_enabled": False,
+            "note": "preview only; reversal requires preview_id + confirm_phrase + approver"}
+
+
 @router.post("/reverse")
-def reverse_je(je_id: int = Query(...), reason: str = Query(...), approver: str = Query(...)):
-    """Reversal only, never delete. Calls post.py reverse --execute (maker-checker
-    enforced by post.py)."""
-    argv = [sys.executable, f"{LEDGER}/post.py", "reverse", str(je_id),
-            "--by", approver, "--reason", reason, "--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+def reverse_je(body: ReverseBody):
+    """Reversal only, never delete. Same gate as /post: preview, confirm phrase,
+    escalation re-check and backup, then post.py reverse --execute (which knows
+    the original maker and enforces maker-checker)."""
+    meta = _PREVIEWS.get(body.preview_id)
+    if not meta or meta.get("kind") != "reverse":
+        raise HTTPException(403, "unknown preview_id — a full preview must be shown first")
+    if body.confirm_phrase != meta["confirm_phrase"]:
+        raise HTTPException(403, f'confirm_phrase must equal {meta["confirm_phrase"]!r}')
+    if not body.approver.strip():
+        raise HTTPException(403, "approver required")
+    con = _con()
+    try:
+        je, lines = _load_reversible(con, meta["je_id"])
+        esc = _escalation_reasons(con, je["entity_id"], lines)
+    finally:
+        con.close()
+    _require_escalation_token(esc, body.approver_token)
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_reverse"
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(DB_PATH, f"{bdir}/headless_books.db.backup")
+    argv = [sys.executable, f"{LEDGER}/post.py", "reverse", str(meta["je_id"]),
+            "--by", body.approver, "--reason", meta["reason"], "--execute"]
+    r = _run_ledger(argv, timeout=120)
     if r.returncode != 0:
         raise HTTPException(500, f"post.py reverse refused: {r.stderr[-500:] or r.stdout[-500:]}")
-    return {"reversed": True, "je_id": je_id, "output": r.stdout.strip()}
+    _PREVIEWS.pop(body.preview_id, None)
+    return {"reversed": True, "je_id": meta["je_id"], "backup_path": bdir, "output": r.stdout.strip()}
 
 
 @router.post("/close")
@@ -522,7 +640,7 @@ def bank_rec_close(entity: str = Query(...), period: str = Query(...)):
         con.close()
     argv = [sys.executable, f"{LEDGER}/bank.py", "close", "--entity", str(e["id"]),
             "--period", period]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    r = _run_ledger(argv, timeout=120)
     return {"close_exit": r.returncode,
             "output": (r.stdout + r.stderr).strip(),
             "note": "bank.py close enforces the zero-residual hard refusal"}
@@ -592,11 +710,11 @@ def dashboard(entity: str = Query("crcapital"), as_of: str = Query("2026-12-31")
              WHERE ba.entity_id=? ORDER BY ba.id
         """, (as_of, eid)).fetchall()
         cash_on_hand = sum(r["balance_cents"] for r in bank_rows)
-        # P&L YTD: net of Revenue - Expenses (sign-flipped by type)
+        # P&L YTD: Revenue - Expenses (credits positive, debits negative for both types)
         ytd = con.execute("""
             SELECT COALESCE(SUM(
                 CASE WHEN a.type='Revenue' THEN l.credit_cents - l.debit_cents
-                     WHEN a.type='Expense' THEN l.debit_cents - l.credit_cents
+                     WHEN a.type='Expense' THEN l.credit_cents - l.debit_cents
                      ELSE 0 END
             ), 0) AS net
               FROM je_lines l
@@ -748,6 +866,7 @@ class ImportBody(BaseModel):
     closing_cents: int
     csv_text: str = Field(..., description="normalized CSV (Date,Description,Amount)")
     source_file: str = "upload.csv"
+    by: str = "console"
 
 
 def _hash_csv(text: str) -> str:
@@ -788,6 +907,7 @@ def statements_import_preview(body: ImportBody):
         "payload": payload,
         "residual_cents": residual,
         "confirm_phrase": f"I approve importing {len(rows)} lines; residual={residual} cents.",
+        "by": body.by,
         "bank_account_id": body.bank_account_id,
         "period": body.period_end[:7],
         "doc_num": None,
@@ -807,6 +927,8 @@ def statements_import_post(preview_id: str, confirm_phrase: str,
         raise HTTPException(403, "unknown preview_id")
     if confirm_phrase != meta["confirm_phrase"]:
         raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
+    if approver == meta["by"] or not approver.strip():
+        raise HTTPException(403, "approver must differ from maker (maker-checker)")
     p = meta["payload"]
     # Escalation re-check: if ANY line is >=$10k, the approver_token is required.
     big = [r for r in meta["preview_lines"] if abs(r["amount_cents"]) >= _ESCALATION_CENTS]
@@ -834,8 +956,7 @@ def statements_import_post(preview_id: str, confirm_phrase: str,
             "--closing-cents", str(p["closing_cents"]),
             "--source-file", p.get("source_file") or os.path.basename(tmpcsv),
             "--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=120)
     try: os.remove(tmpcsv)
     except OSError: pass
     if r.returncode != 0:
@@ -1049,8 +1170,7 @@ def categorize_post(preview_id: str, confirm_phrase: str, approver: str,
     for l in meta["payload"]["lines"]:
         argv += ["--line", f'{l["account_id"]}|{l["debit_cents"]}|{l["credit_cents"]}|{l["memo"]}']
     argv += ["--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=120)
     if r.returncode != 0:
         raise HTTPException(500, f"post.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
     _PREVIEWS.pop(preview_id, None)
@@ -1078,8 +1198,7 @@ def rec_check(statement_id: int):
         con.close()
     argv = [sys.executable, f"{LEDGER}/bank.py", "rec",
             "--bank-account-id", str(row["ba_id"]), "--period", row["period"]]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=60,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=60)
     return {"exit": r.returncode, "output": (r.stdout + r.stderr).strip()}
 
 
@@ -1148,8 +1267,7 @@ def sales_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
         raise HTTPException(404, f"unknown entity {entity!r}")
     argv = [sys.executable, f"{LEDGER}/ar.py", "aging",
             "--entity", str(e["id"]), "--as-of", as_of]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=60,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=60)
     return {"entity": entity, "as_of": as_of,
             "exit": r.returncode,
             "output": (r.stdout + r.stderr).strip()}
@@ -1218,6 +1336,7 @@ def sales_invoice_preview(body: InvoiceBody):
         # doc_num preview
         doc_num = _next_doc_num(con, eid)
         phrase = f"I approve invoice {doc_num} for {_money(total)}."
+        esc = _doc_escalation_reasons(con, eid, payload["lines"], total)
         meta = {
             "preview_id": pid, "kind": "invoice",
             "entity_id": eid, "entity": e["short_name"], "legal_name": e["legal_name"],
@@ -1227,6 +1346,7 @@ def sales_invoice_preview(body: InvoiceBody):
             "by": body.by, "source": body.source,
             "preview_lines": rendered, "total_cents": total,
             "total": _money(total), "confirm_phrase": phrase, "payload": payload,
+            "escalation": bool(esc), "escalation_reasons": esc,
         }
         _PREVIEWS[pid] = meta
         return {"preview_id": pid, "preview": meta, "post_enabled": False,
@@ -1247,15 +1367,10 @@ def sales_invoice_post(preview_id: str, confirm_phrase: str, approver: str,
         raise HTTPException(403, "approver must differ from maker")
     con = _con()
     try:
-        big = con.execute(
-            "SELECT COALESCE(MAX(balance_cents),0) FROM invoices WHERE entity_id=?", (meta["entity_id"],)
-        ).fetchone()[0]
+        esc = _doc_escalation_reasons(con, meta["entity_id"], meta["payload"]["lines"], meta["total_cents"])
     finally:
         con.close()
-    if meta["total_cents"] >= _ESCALATION_CENTS:
-        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
-        if not token or approver_token != token:
-            raise HTTPException(403, "ESCALATE TO JIMMY: invoice ≥ $10k; approver token required")
+    _require_escalation_token(esc, approver_token)
     stamp = datetime.now().strftime("%Y-%m-%d")
     bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_invoice"
     os.makedirs(bdir, exist_ok=True)
@@ -1269,10 +1384,9 @@ def sales_invoice_post(preview_id: str, confirm_phrase: str, approver: str,
     if meta["memo"]: argv += ["--memo", meta["memo"]]
     if meta["due_date"]: argv += ["--due-date", meta["due_date"]]
     for l in meta["payload"]["lines"]:
-        argv += ["--line", f'{int(l["rate_cents"])}|{int(l["qty"])}|{l["account_id"]}|{l.get("description","")}']
+        argv += ["--line", _doc_line_arg(l)]
     argv += ["--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=120)
     if r.returncode != 0:
         raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
     _PREVIEWS.pop(preview_id, None)
@@ -1368,8 +1482,7 @@ def sales_payment_post(preview_id: str, confirm_phrase: str, approver: str,
             "--amount", str(meta["amount_cents"]),
             "--bank-account", str(gl_acct["account_id"]),
             "--date", meta["date"], "--by", meta["by"], "--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=120)
     if r.returncode != 0:
         raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
     _PREVIEWS.pop(preview_id, None)
@@ -1529,6 +1642,7 @@ def purchases_bill_preview(body: BillBody):
         pid = _canonical(payload)
         doc_num = _next_doc_num(con, eid)
         phrase = f"I approve bill {doc_num} for {_money(total)}."
+        esc = _doc_escalation_reasons(con, eid, payload["lines"], total)
         meta = {
             "preview_id": pid, "kind": "bill",
             "entity_id": eid, "entity": e["short_name"], "legal_name": e["legal_name"],
@@ -1537,6 +1651,7 @@ def purchases_bill_preview(body: BillBody):
             "by": body.by,
             "preview_lines": rendered, "total_cents": total,
             "total": _money(total), "confirm_phrase": phrase, "payload": payload,
+            "escalation": bool(esc), "escalation_reasons": esc,
         }
         _PREVIEWS[pid] = meta
         return {"preview_id": pid, "preview": meta, "post_enabled": False,
@@ -1555,10 +1670,12 @@ def purchases_bill_post(preview_id: str, confirm_phrase: str, approver: str,
         raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
     if approver == meta["by"] or not approver.strip():
         raise HTTPException(403, "approver must differ from maker")
-    if meta["total_cents"] >= _ESCALATION_CENTS:
-        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
-        if not token or approver_token != token:
-            raise HTTPException(403, "ESCALATE: bill ≥ $10k; approver token required")
+    con = _con()
+    try:
+        esc = _doc_escalation_reasons(con, meta["entity_id"], meta["payload"]["lines"], meta["total_cents"])
+    finally:
+        con.close()
+    _require_escalation_token(esc, approver_token)
     stamp = datetime.now().strftime("%Y-%m-%d")
     bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_bill"
     os.makedirs(bdir, exist_ok=True)
@@ -1569,10 +1686,9 @@ def purchases_bill_post(preview_id: str, confirm_phrase: str, approver: str,
             "--date", meta["date"], "--by", meta["by"], "--doc", meta["doc_num"]]
     if meta["due_date"]: argv += ["--due-date", meta["due_date"]]
     for l in meta["payload"]["lines"]:
-        argv += ["--line", f'{int(l["rate_cents"])}|{int(l["qty"])}|{l["account_id"]}|{l.get("description","")}']
+        argv += ["--line", _doc_line_arg(l)]
     argv += ["--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=120)
     if r.returncode != 0:
         raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
     _PREVIEWS.pop(preview_id, None)
@@ -1667,8 +1783,7 @@ def purchases_billpayment_post(preview_id: str, confirm_phrase: str, approver: s
             "--amount", str(meta["amount_cents"]),
             "--bank-account", str(gl_acct["account_id"]),
             "--date", meta["date"], "--by", meta["by"], "--execute"]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=120)
     if r.returncode != 0:
         raise HTTPException(500, f"ar.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
     _PREVIEWS.pop(preview_id, None)
@@ -1719,8 +1834,7 @@ def reports_run(report: str = Query(...), entity: str = Query(...),
     argv = [sys.executable, f"{LEDGER}/report.py", report,
             "--entity", entity, "--year", str(year), "--month", str(month),
             "--format", format, "--out", out_name]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=180,
-                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    r = _run_ledger(argv, timeout=180)
     files = []
     # report.py writes "<Company> - <Report> - <Period>.xlsx" inside the out dir
     for p in sorted(glob.glob(f"{out_name}/*.{format if format!="both" else "xlsx"}")):

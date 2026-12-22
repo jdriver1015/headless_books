@@ -125,7 +125,7 @@
     [['dashboard','Dashboard'],['banking','Banking'],['sales','Sales'],['purchases','Purchases'],['reports','Reports']].forEach(function (r) {
       var a = el('a', state.route === r[0] ? 'active' : '', r[1]);
       a.href = '#/' + r[0];
-      a.onclick = function (e) { e.preventDefault(); state.route = r[0]; render(); };
+      a.onclick = function (e) { e.preventDefault(); state.route = r[0]; state.subRoute = null; render(); };
       side.appendChild(a);
     });
     wrap.appendChild(side);
@@ -807,27 +807,32 @@
       .then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
       .then(function (out) {
         if (out.s >= 400) { showError(JSON.stringify(out.j)); return; }
-        showPreview(out.j, previewPath, postPath);
+        showPreview(out.j, postPath, extractPreview);
       }).catch(function (e) { showError(e.message); });
   }
-  function showPreview(resp, previewPath, postPath) {
+  function showPreview(resp, postPath, extractPreview) {
     var m = document.getElementById('hb-main'); if (!m) return;
     var p = extractPreview(resp);
     var wrap = el('div', 'hb-preview');
     wrap.appendChild(el('h4', null, 'Preview · doc ' + (p.doc_num || '')));
     if (p.preview_lines) {
       var t = el('table', 'hb-table');
-      t.innerHTML = '<tr><th>Account</th><th class="r">Debit</th><th class="r">Credit</th></tr>';
+      t.innerHTML = '<tr><th>Account</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr>';
       p.preview_lines.forEach(function (l) {
         var tr = el('tr');
         tr.appendChild(el('td', null, l.account_name));
-        tr.appendChild(el('td', 'r', l.debit || '-'));
-        tr.appendChild(el('td', 'r', l.credit || '-'));
+        tr.appendChild(el('td', 'r', String(l.qty)));
+        tr.appendChild(el('td', 'r', money(l.rate_cents)));
+        tr.appendChild(el('td', 'r', money(l.line_amount_cents)));
         t.appendChild(tr);
       });
       wrap.appendChild(t);
     }
     if (p.total_cents !== undefined) wrap.appendChild(el('div', null, 'Total: ' + money(p.total_cents)));
+    if (p.escalation) {
+      wrap.appendChild(el('div', null, '⚠ ESCALATION REQUIRED:'));
+      p.escalation_reasons.forEach(function (r) { wrap.appendChild(el('div', 'hb-muted', '· ' + r)); });
+    }
     wrap.appendChild(el('div', null, 'Confirm phrase: "' + p.confirm_phrase + '"'));
     var ta = el('textarea', 'hb-input'); ta.placeholder='PHASE6_APPROVER_TOKEN (vault)'; ta.value='';
     var btn = el('button', 'hb-btn', 'Post');
