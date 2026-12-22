@@ -222,6 +222,11 @@ def create_app():
         return scoped(request, code, lambda con, user, ent: done(
             modules.close_reconciliation(con, user, ent, statement_id)), True)
 
+    @app.post("/api/e/{code}/statements/{statement_id}/delete")
+    def remove_statement(code: str, statement_id: int, request: Request):
+        return scoped(request, code, lambda con, user, ent: done(
+            modules.delete_statement(con, user, ent, statement_id)), True)
+
     @app.post("/api/e/{code}/statement-lines/{line_id}/{action}")
     def line_action(code: str, line_id: int, action: str, request: Request, body: dict = Body(default={})):
         def fn(con, user, ent):
@@ -390,6 +395,7 @@ def create_app():
             if not target or target["kind"] != "agent":
                 raise BooksError("API keys are for agent users only")
             key = core.issue_token(con, user_id, "api", str(body.get("label") or "mcp")[:60])
+            con.execute("INSERT OR IGNORE INTO agent_owners VALUES(?,?)", (user_id, user["id"]))
             core.audit(con, user, None, "key.create", f"user:{target['username']}")
             return {"key": key}
         return run(request, fn, True)
@@ -428,6 +434,13 @@ def create_app():
 
     async def root(scope, receive, send):
         """/mcp goes to the MCP server (bearer key required); everything else to the web app."""
+        if scope["type"] == "http" and scope["method"] == "POST":
+            sent = dict(scope["headers"]).get(b"content-length", b"")
+            limit = 10_000 if scope["path"] == "/api/login" else 60_000_000
+            if not sent.isdigit() or int(sent) > limit:
+                await JSONResponse({"detail": "the request is too large or has no length"},
+                                   status_code=413)(scope, receive, send)
+                return
         if scope["type"] == "http" and scope["path"].rstrip("/") == "/mcp":
             headers = {k.decode().lower(): v.decode("latin-1") for k, v in scope["headers"]}
             try:

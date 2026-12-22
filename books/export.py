@@ -1,6 +1,7 @@
 """Turn any report into CSV, Excel or PDF bytes."""
 import csv
 import io
+import re
 from xml.sax.saxutils import escape
 
 from openpyxl import Workbook
@@ -13,16 +14,21 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from .core import money
 
 
+def _clean(text) -> str:
+    """Spreadsheet and PDF writers reject control characters."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", str(text))
+
+
 def _safe(text) -> str:
     """Stop spreadsheet programs treating imported text as a formula."""
-    text = "" if text is None else str(text)
+    text = "" if text is None else _clean(text)
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
 def to_csv(report) -> bytes:
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow([c["label"] for c in report["columns"]])
+    w.writerow([_safe(c["label"]) for c in report["columns"]])
     for r in report["rows"]:
         w.writerow([(f"{r[c['key']] / 100:.2f}" if r.get(c["key"]) is not None else "")
                     if c["type"] == "money" else _safe(r.get(c["key"])) for c in report["columns"]])
@@ -40,7 +46,7 @@ def to_xlsx(report) -> bytes:
         ws.cell(ws.max_row, 1).font = font
     ws.append([])
     cols = report["columns"]
-    ws.append([c["label"] for c in cols])
+    ws.append([_safe(c["label"]) for c in cols])
     header = ws.max_row
     for i, c in enumerate(cols, 1):
         cell = ws.cell(header, i)
@@ -76,7 +82,7 @@ def to_pdf(report) -> bytes:
     size = landscape(letter) if len(cols) > 4 else letter
     small = 5.5 if len(cols) > 10 else 8
     cell = styles["BodyText"].clone("cell", fontSize=small, leading=small + 2)
-    data = [[c["label"] for c in cols]]
+    data = [[_clean(c["label"]) for c in cols]]
     commands = [("FONT", (0, 0), (-1, -1), "Helvetica", small), ("FONT", (0, 0), (-1, 0), "Helvetica-Bold", small),
                 ("LINEBELOW", (0, 0), (-1, -1), 0.25, colors.HexColor("#e8eaef")),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 3),
@@ -91,7 +97,7 @@ def to_pdf(report) -> bytes:
             if c["type"] == "money":
                 line.append(money(v) if v is not None else "")
             else:
-                line.append(Paragraph(escape(str(v or "")), cell))
+                line.append(Paragraph(escape(_clean(v or "")), cell))
         data.append(line)
         if r["style"]:
             commands.append(("FONT", (0, n), (-1, n), "Helvetica-Bold", small))
@@ -108,8 +114,8 @@ def to_pdf(report) -> bytes:
     widths = [money_w if c["type"] == "money" else (width - money_w * money_cols) / max(text_cols, 1) for c in cols]
     table = Table(data, colWidths=widths, repeatRows=1)
     table.setStyle(TableStyle(commands))
-    doc.build([Paragraph(escape(report["company"]), styles["Title"]), Paragraph(escape(report["title"]), styles["Heading2"]),
-               Paragraph(escape(report["subtitle"]), styles["BodyText"]), Spacer(1, 10), table])
+    doc.build([Paragraph(escape(_clean(report["company"])), styles["Title"]), Paragraph(escape(_clean(report["title"])), styles["Heading2"]),
+               Paragraph(escape(_clean(report["subtitle"])), styles["BodyText"]), Spacer(1, 10), table])
     return out.getvalue()
 
 

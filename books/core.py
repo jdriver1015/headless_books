@@ -133,6 +133,8 @@ def create_user(con, actor, username, name, role, kind="human", password=None, l
         "INSERT INTO users(username,name,kind,role,limit_cents,password) VALUES(?,?,?,?,?,?)",
         (username, name or username, kind, role, limit_cents,
          hash_password(password) if kind == "human" else None)).lastrowid
+    if kind == "agent" and actor is not None:
+        con.execute("INSERT OR IGNORE INTO agent_owners VALUES(?,?)", (uid, actor["id"]))
     audit(con, actor, None, "user.create", f"user:{username}", role=role, kind=kind, limit=limit_cents)
     return uid
 
@@ -191,8 +193,9 @@ def principal(con, token: str | None, kind: str) -> dict:
 
 def login(con, username: str, password: str) -> tuple[str | None, str]:
     """Returns (session token, error). Failures must still commit the lockout counter."""
+    password = password if isinstance(password, str) else ""
     u = con.execute("SELECT * FROM users WHERE username=? AND kind='human' AND active=1",
-                    ((username or "").strip().lower(),)).fetchone()
+                    (str(username or "").strip().lower(),)).fetchone()
     if u and u["locked_until"] and u["locked_until"] > now():
         return None, "too many failed attempts; try again in 15 minutes"
     if not u or not check_password(password, u["password"]):
@@ -328,6 +331,11 @@ def close_period(con, actor, ent, month) -> None:
                     " AND substr(tx_date,1,7)<=?", (ent["id"], month)).fetchone()[0]
     if n:
         raise BooksError(f"{n} draft or pending entries are dated on or before {month}; post or void them first")
+    from . import extras  # imported here because extras builds on core
+    due = [s["name"] for s in extras.schedules(con, ent) if s["next_date"] and s["next_date"][:7] <= month]
+    if due:
+        raise BooksError(f"recurring entries are still due on or before {month}: {', '.join(due)}."
+                         " Submit or stop them first")
     con.execute("INSERT INTO periods VALUES(?,?,?,?)", (ent["id"], month, actor["id"], now()))
     audit(con, actor, ent["id"], "period.close", f"period:{month}")
 
@@ -448,6 +456,28 @@ def in_open_import(con, entry_id) -> bool:
                             (entry_id,)).fetchone())
 
 
+def _count_failure(con, user_id, action) -> None:
+    u = dict(con.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone())
+    failed, until = u["failed"] + 1, u["locked_until"]
+    if failed >= 5:
+        until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=15)).isoformat(timespec="seconds")
+        failed = 0
+    con.execute("UPDATE users SET failed=?, locked_until=? WHERE id=?", (failed, until, user_id))
+    audit(con, u, None, action, f"user:{u['username']}", locked=failed == 0)
+
+
+def confirm_password(con, actor, password, message) -> None:
+    """Re-check a signed-in person's password, sharing the sign-in lockout."""
+    u = con.execute("SELECT password, locked_until FROM users WHERE id=?", (actor["id"],)).fetchone()
+    if u["locked_until"] and u["locked_until"] > now():
+        raise BooksError("too many failed attempts; try again in 15 minutes", 403)
+    if not check_password(password, u["password"]):
+        exc = BooksError(message, 403)
+        if password:
+            exc.after_rollback = lambda c: _count_failure(c, actor["id"], "password.failed")
+        raise exc
+
+
 def approve_block(con, actor, e) -> str:
     """Why this person may not approve this entry, or '' if they may."""
     if e["status"] != "pending":
@@ -460,6 +490,13 @@ def approve_block(con, actor, e) -> str:
         return "you do not have the approver role"
     if actor["id"] in (e["created_by"], e["submitted_by"]):
         return "you prepared this entry, so someone else must approve it"
+    hands = {e["created_by"], e["submitted_by"]} | {r[0] for r in con.execute(
+        "SELECT user_id FROM contributors WHERE entry_id=?", (e["id"],))}
+    if actor["id"] in hands:
+        return "you set up the schedule or rule behind this entry, so someone else must approve it"
+    owned = {r[0] for r in con.execute("SELECT agent_id FROM agent_owners WHERE user_id=?", (actor["id"],))}
+    if owned & hands:
+        return "you control the agent that prepared this entry, so someone else must approve it"
     if actor["id"] == e["first_approver"]:
         return "you already approved it; a second approver is needed"
     if actor["limit_cents"] is not None and e["total_cents"] > actor["limit_cents"]:
@@ -477,9 +514,11 @@ def approve_entry(con, actor, entry_id, confirm, password=None) -> str:
     if (confirm or "").strip() != rules["confirm_phrase"]:
         raise BooksError("the confirmation does not match: " + rules["confirm_phrase"])
     if rules["password_required"]:
-        stored = con.execute("SELECT password FROM users WHERE id=?", (actor["id"],)).fetchone()[0]
-        if not check_password(password, stored):
-            raise BooksError("this amount needs your password; it was missing or wrong", 403)
+        confirm_password(con, actor, password, "this amount needs your password; it was missing or wrong")
+    if con.execute("SELECT 1 FROM applications a JOIN documents p ON p.id=a.payment_id JOIN documents t"
+                   " ON t.id=a.target_id JOIN entries te ON te.id=t.entry_id WHERE p.entry_id=?"
+                   " AND te.reversed_by IS NOT NULL", (entry_id,)).fetchone():
+        raise BooksError("the invoice or bill this pays has been reversed; reject this entry", 409)
     check_open(con, e["entity_id"], e["tx_date"])
     for r in con.execute("SELECT a.number, a.active, l.debit_cents, l.credit_cents FROM lines l"
                          " JOIN accounts a ON a.id=l.account_id WHERE l.entry_id=?", (entry_id,)):
@@ -498,7 +537,9 @@ def approve_entry(con, actor, entry_id, confirm, password=None) -> str:
     if due:
         # The preparer's requested reversal now goes into the queue for approval.
         maker = dict(con.execute("SELECT * FROM users WHERE id=?", (e["created_by"],)).fetchone())
-        reverse_entry(con, {**maker, "role": "preparer"}, entry_id, due["reverse_on"], "automatic reversal")
+        mirror = reverse_entry(con, {**maker, "role": "preparer"}, entry_id, due["reverse_on"], "automatic reversal")
+        con.execute("INSERT OR IGNORE INTO contributors SELECT ?, user_id FROM contributors WHERE entry_id=?",
+                    (mirror, entry_id))
     return "posted"
 
 
@@ -547,6 +588,9 @@ def reverse_entry(con, actor, entry_id, tx_date, reason) -> int:
                            " JOIN entries pe ON pe.id=p.entry_id WHERE a.target_id=?"
                            " AND pe.status<>'void' AND pe.reversed_by IS NULL", (doc["id"],)).fetchone():
         raise BooksError("payments are applied to this document; reverse them first")
+    if doc and con.execute("SELECT COUNT(DISTINCT account_id) FROM lines WHERE entry_id=?",
+                           (entry_id,)).fetchone()[0] == 1:
+        raise BooksError("this document came over from QuickBooks with its history; use a credit instead", 409)
     lines = [{"account": r["number"], "debit": r["credit_cents"] / 100, "credit": r["debit_cents"] / 100}
              for r in con.execute("SELECT a.number, l.debit_cents, l.credit_cents FROM lines l"
                                   " JOIN accounts a ON a.id=l.account_id WHERE l.entry_id=?", (entry_id,))]
@@ -571,7 +615,7 @@ def get_entry(con, actor, entry_id) -> dict:
     due = con.execute("SELECT reverse_on FROM auto_reversals WHERE entry_id=?", (entry_id,)).fetchone()
     e["reverse_on"] = due["reverse_on"] if due else None
     e["attachments"] = [dict(r) for r in con.execute(
-        "SELECT a.id,a.name,a.size,a.sha256,a.uploaded_by,u.name AS uploaded_by_name FROM attachments a"
+        "SELECT a.id,a.name,a.size,a.sha256,a.uploaded_by,a.uploaded_at,u.name AS uploaded_by_name FROM attachments a"
         " JOIN users u ON u.id=a.uploaded_by WHERE a.entry_id=? ORDER BY a.id", (entry_id,))]
     e["rules"] = approval_rules(con, e)
     e["approve_block"] = approve_block(con, actor, e)

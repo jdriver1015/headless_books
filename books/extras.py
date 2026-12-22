@@ -90,6 +90,7 @@ def run_due(con, actor, ent) -> dict:
             except BooksError as exc:
                 problems.append(f"{s['name']} ({when}): {exc}")
                 break
+            con.execute("INSERT OR IGNORE INTO contributors VALUES(?,?)", (eid, s["created_by"]))
             runs += 1
             con.execute("UPDATE schedules SET runs=? WHERE id=?", (runs, s["id"]))
             created.append(eid)
@@ -124,6 +125,8 @@ def attach(con, actor, ent, entry_id, name, data) -> int:
     digest = hashlib.sha256(raw).hexdigest()
     aid = con.execute("INSERT INTO attachments(entry_id,name,size,sha256,data,uploaded_by,uploaded_at)"
                       " VALUES(?,?,?,?,?,?,?)", (entry_id, name, len(raw), digest, raw, actor["id"], core.now())).lastrowid
+    if e["status"] == "pending":  # new evidence: any first approval has to be given again
+        con.execute("UPDATE entries SET first_approver=NULL WHERE id=?", (entry_id,))
     audit(con, actor, ent["id"], "entry.attach", f"entry:{e['doc_num']}", file=name, sha256=digest)
     return aid
 
@@ -201,6 +204,7 @@ def create_credit(con, actor, ent, kind, document_id, credit_date, amount, accou
                     " WHERE d.id=? AND d.entity_id=? AND d.kind=?", (document_id, ent["id"], kind)).fetchone()
     if not t or t["status"] != "posted" or t["reversed_by"]:
         raise BooksError(f"that {kind} is not posted and open")
+    modules._check_not_reversing(con, t)
     if date(credit_date) < t["doc_date"]:
         raise BooksError(f"the credit is dated before the {kind}")
     amt = cents(amount)
@@ -210,7 +214,7 @@ def create_credit(con, actor, ent, kind, document_id, credit_date, amount, accou
     other = core.account(con, ent, account_ref)
     if other["subtype"] in ("bank", "accounts_receivable", "accounts_payable"):
         raise BooksError("choose the revenue or expense account the credit reduces, not a bank or control account")
-    control = modules._control(con, ent, "accounts_receivable" if kind == "invoice" else "accounts_payable")
+    control = modules._control_of(con, t["entry_id"])
     dr, cr = (other["number"], control) if kind == "invoice" else (control, other["number"])
     value = f"{amt // 100}.{amt % 100:02d}"
     entry_id = core.create_entry(
@@ -239,6 +243,7 @@ def add_rule(con, actor, ent, contains, account_ref, memo="") -> int:
         raise BooksError("there is already a rule for that text")
     rid = con.execute("INSERT INTO bank_rules(entity_id,contains,account_id,memo) VALUES(?,?,?,?)",
                       (ent["id"], contains, a["id"], (memo or "").strip()[:200])).lastrowid
+    con.execute("INSERT OR REPLACE INTO rule_authors VALUES(?,?)", (rid, actor["id"]))
     audit(con, actor, ent["id"], "rule.create", f"rule:{rid}", contains=contains, account=a["number"])
     return rid
 
@@ -270,7 +275,10 @@ def apply_rules(con, actor, ent, statement_id) -> dict:
             skipped += 1
             continue
         try:
-            created.append(modules.categorize_line(con, actor, ent, ln["id"], hits[0]["number"], hits[0]["memo"]))
+            eid = modules.categorize_line(con, actor, ent, ln["id"], hits[0]["number"], hits[0]["memo"])
+            con.executemany("INSERT OR IGNORE INTO contributors SELECT ?, user_id FROM rule_authors WHERE rule_id=?",
+                            [(eid, r["id"]) for r in hits])
+            created.append(eid)
         except BooksError:
             skipped += 1
     return {"created": created, "left": skipped}

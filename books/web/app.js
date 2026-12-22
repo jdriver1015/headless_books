@@ -85,7 +85,7 @@ function filesCard(e) {
     await act(async () => co(`/entries/${e.id}/files/add`, await encodeFile(input.files[0])), 'File attached');
   } });
   return card(h('h2', null, 'Supporting files'),
-    table([{ label: 'File', render: (a) => h('a', { href: `/api/e/${company}/files/${a.id}` }, a.name) }, { label: 'Added by', key: 'uploaded_by_name' }, { label: 'Size', render: (a) => Math.ceil(a.size / 1024) + ' KB' },
+    table([{ label: 'File', render: (a) => h('a', { href: `/api/e/${company}/files/${a.id}` }, a.name) }, { label: 'Added by', render: (a) => a.uploaded_by_name + (e.posted_at && a.uploaded_at > e.posted_at ? ' (after posting)' : '') }, { label: 'Size', render: (a) => Math.ceil(a.size / 1024) + ' KB' },
       { label: '', render: (a) => e.status === 'draft' && a.uploaded_by === me.user.id ? btn('Remove', () => act(() => co(`/files/${a.id}/remove`, {}), 'Removed'), 'small plain') : '' }], e.attachments, { empty: 'No files attached.' }),
     can('preparer') && e.status !== 'void' && h('div', { class: 'row noprint' }, input));
 }
@@ -241,14 +241,21 @@ const PAGES = {
     const cell = (ln) => {
       if (ln.entry_id) return h('div', { class: 'row' }, h('a', { href: '#/entry/' + ln.entry_id }, 'Entry ' + ln.doc_num), pill(ln.cleared ? 'cleared' : ln.entry_status, ln.cleared ? 'good' : 'wait'), open && btn('Unmatch', () => act(() => co(`/statement-lines/${ln.id}/match`, { entry_id: null })), 'small plain'));
       if (!open) return pill('no entry', 'bad');
-      if (ln.candidates.length) return h('div', { class: 'row' }, ln.candidates.map((c) => btn(`Match ${c.doc_num} (${c.tx_date})`, () => act(() => co(`/statement-lines/${ln.id}/match`, { entry_id: c.id }), 'Matched'), 'small plain')));
+      if (ln.candidates.length) {
+        const match = (entryId) => act(() => co(`/statement-lines/${ln.id}/match`, { entry_id: entryId }), 'Matched');
+        const label = (c) => `${c.doc_num} ${c.payee || 'no payee'} (${c.tx_date})`;
+        if (ln.candidates.length === 1) return btn('Match ' + label(ln.candidates[0]), () => match(ln.candidates[0].id), 'small plain');
+        const pick = h('select', { 'aria-label': 'Entry to match to ' + ln.description }, ln.candidates.map((c) => h('option', { value: c.id }, label(c))));
+        return h('div', { class: 'row' }, pick, btn('Match', () => match(+pick.value), 'small'));
+      }
       const select = h('select', { 'aria-label': 'Account for ' + ln.description }, accountOptions(accounts, (a) => a.number !== r.number && !a.subtype.startsWith('accounts_')).map(([v, t]) => h('option', { value: v }, t)));
       return h('div', { class: 'row' }, select, btn('Submit', () => act(() => co(`/statement-lines/${ln.id}/categorize`, { account: select.value }), 'Entry submitted for approval'), 'small'));
     };
     return [head(r.account + ' statement', `${r.period_start} to ${r.period_end}`,
       btn('Reconciliation report', () => { sessionStorage.setItem('statement', id); go('#/reports/bank_reconciliation'); }, 'plain'),
+      !r.reconciled_at && can('approver') && btn('Remove statement', () => drawer('Remove this statement?', h('div', null, 'The imported lines and their matches are removed. Journal entries stay.'), 'Remove', async () => { await co(`/statements/${id}/delete`, {}); location.hash = '#/banking'; }), 'plain'),
       !r.reconciled_at && can('approver') && h('button', { class: 'btn', disabled: !r.can_close, onclick: () => act(() => co(`/statements/${id}/close`, {}), 'Reconciled') }, 'Close reconciliation')),
-      open && r.lines.some((l) => !l.entry_id) && h('div', { class: 'row noprint' }, btn('Apply bank rules', () => act(async () => { const out = await co(`/statements/${id}/apply-rules`, {}); toast(`${out.created.length} entries submitted, ${out.left} lines left for you`); }), 'plain')),
+      open && r.lines.some((l) => !l.entry_id) && h('div', { class: 'row noprint' }, btn('Apply bank rules', () => act(async () => { const out = await co(`/statements/${id}/apply-rules`, {}); toast(`Entries submitted: ${out.created.length}. Lines left for you: ${out.left}.`); }), 'plain')),
       r.reconciled_at && h('div', { class: 'note' }, 'Reconciled ' + r.reconciled_at.slice(0, 10) + '.'),
       h('div', { class: 'kpis' }, [['Statement closing', r.closing_cents], ['Book balance', r.book_cents], ['Outstanding', r.outstanding_cents], ['Difference', r.difference_cents]].map(([k, v]) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, money(v))))),
       card(table([{ label: 'Date', key: 'tx_date' }, { label: 'Description', key: 'description' }, { label: 'Amount', key: 'amount_cents', money: true }, { label: 'Books', render: cell }], r.lines))];

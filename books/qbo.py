@@ -9,6 +9,7 @@ import datetime as dt
 import io
 import json
 import re
+import zipfile
 
 from openpyxl import load_workbook
 
@@ -44,8 +45,18 @@ def _grid(upload) -> list[list]:
     name = str(upload.get("name") or "").lower()
     if name.endswith(".xlsx"):
         try:
+            unpacked = sum(i.file_size for i in zipfile.ZipFile(io.BytesIO(raw)).infolist())
+        except zipfile.BadZipFile:
+            unpacked = 0
+        if unpacked > 200_000_000:
+            raise BooksError(f"{upload.get('name')} is too large once unpacked")
+        try:
             sheet = load_workbook(io.BytesIO(raw), read_only=True).worksheets[0]
-            rows = [list(r) for r in sheet.iter_rows(values_only=True)]
+            rows = []
+            for r in sheet.iter_rows(values_only=True, max_col=60):
+                rows.append(list(r))
+                if len(rows) > 200_000:
+                    break
         except Exception:
             raise BooksError(f"{upload.get('name')} is not a readable Excel file")
     elif name.endswith(".csv"):
@@ -56,6 +67,8 @@ def _grid(upload) -> list[list]:
         rows = list(csv.reader(io.StringIO(text)))
     else:
         raise BooksError("export from QuickBooks as Excel (.xlsx) or CSV")
+    if len(rows) > 200_000:
+        raise BooksError(f"{upload.get('name')} has more than 200,000 rows")
     return [[_cell(c) for c in r] for r in rows]
 
 
@@ -354,6 +367,12 @@ def run_import(con, actor, ent, as_of, files: dict) -> dict:
             raise BooksError(f"the {FILES[key]} file is required")
     if con.execute("SELECT 1 FROM entries WHERE entity_id=? AND status<>'void'", (ent["id"],)).fetchone():
         raise BooksError("this company already has entries; import into an empty company")
+    for table in ("bank_rules", "schedules"):
+        if con.execute(f"SELECT 1 FROM {table} WHERE entity_id=?", (ent["id"],)).fetchone():
+            raise BooksError("import before setting up bank rules, recurring entries or budgets")
+    if con.execute("SELECT 1 FROM budgets b JOIN accounts a ON a.id=b.account_id WHERE a.entity_id=?",
+                   (ent["id"],)).fetchone():
+        raise BooksError("import before setting up bank rules, recurring entries or budgets")
     if core.closed_through(con, ent["id"]):
         raise BooksError("this company has a closed period")
 
@@ -528,9 +547,7 @@ def approve_batch(con, actor, ent, batch_id, confirm, password) -> str:
         raise BooksError(why, 403)
     if (confirm or "").strip() != _phrase(ent, b):
         raise BooksError("the confirmation does not match: " + _phrase(ent, b))
-    stored = con.execute("SELECT password FROM users WHERE id=?", (actor["id"],)).fetchone()[0]
-    if not core.check_password(password, stored):
-        raise BooksError("approving an import needs your password; it was missing or wrong", 403)
+    core.confirm_password(con, actor, password, "approving an import needs your password; it was missing or wrong")
     if _largest(con, batch_id) >= ent["dual_cents"] and not b["first_approver"]:
         con.execute("UPDATE import_batches SET first_approver=? WHERE id=?", (actor["id"], batch_id))
         audit(con, actor, ent["id"], "import.first_approval", f"import:{batch_id}")

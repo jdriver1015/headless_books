@@ -132,6 +132,18 @@ def _available(con, target_id) -> int:
     return total - used
 
 
+def _check_not_reversing(con, document) -> None:
+    if con.execute("SELECT 1 FROM entries WHERE reversal_of=? AND status<>'void'", (document["entry_id"],)).fetchone():
+        raise BooksError("a reversal of that document is waiting; approve or void it first", 409)
+
+
+def _control_of(con, entry_id) -> str:
+    """The receivable or payable account the document itself used."""
+    return con.execute("SELECT a.number FROM lines l JOIN accounts a ON a.id=l.account_id WHERE l.entry_id=?"
+                       " AND a.subtype IN ('accounts_receivable','accounts_payable') ORDER BY l.id",
+                       (entry_id,)).fetchone()[0]
+
+
 def record_payment(con, actor, ent, kind, document_id, pay_date, amount, bank_account, number="", submit=True) -> int:
     """kind 'receipt' pays an invoice, 'payment' pays a bill."""
     if kind not in ("receipt", "payment"):
@@ -142,6 +154,7 @@ def record_payment(con, actor, ent, kind, document_id, pay_date, amount, bank_ac
                     " WHERE d.id=? AND d.entity_id=? AND d.kind=?", (document_id, ent["id"], target_kind)).fetchone()
     if not t or t["status"] != "posted" or t["reversed_by"]:
         raise BooksError(f"that {target_kind} is not posted and open")
+    _check_not_reversing(con, t)
     date(pay_date)
     if pay_date < t["doc_date"]:
         raise BooksError(f"the payment is dated before the {target_kind}")
@@ -152,7 +165,7 @@ def record_payment(con, actor, ent, kind, document_id, pay_date, amount, bank_ac
     bank = core.account(con, ent, bank_account)
     if bank["subtype"] != "bank":
         raise BooksError("choose a bank account")
-    control = _control(con, ent, "accounts_receivable" if kind == "receipt" else "accounts_payable")
+    control = _control_of(con, t["entry_id"])
     dr, cr = (bank["number"], control) if kind == "receipt" else (control, bank["number"])
     entry_id = core.create_entry(
         con, actor, ent, pay_date, f"Payment of {target_kind} {t['number']}",
@@ -258,17 +271,21 @@ def _statement(con, ent, statement_id) -> dict:
     return dict(row)
 
 
-def _candidates(con, account_id, amount, near) -> list[dict]:
-    """Unclaimed entries with this exact bank movement, nearest date first."""
-    return [dict(r) for r in con.execute(
-        "SELECT e.id,e.doc_num,e.tx_date,e.payee,e.status FROM entries e JOIN lines l ON l.entry_id=e.id"
-        " WHERE l.account_id=? AND e.status IN ('posted','pending') AND e.reversed_by IS NULL"
-        " AND e.reversal_of IS NULL AND e.id NOT IN (SELECT s.entry_id FROM statement_lines s"
+def _candidates(con, account_id, amount, near, description="", through="9999-12-31") -> list[dict]:
+    """Every unclaimed entry with this exact bank movement: payee named on the bank line first,
+    then nearest date."""
+    found = [dict(r) for r in con.execute(
+        "SELECT e.id,e.doc_num,e.tx_date,e.payee,e.status,e.reversed_by,e.reversal_of FROM entries e JOIN lines l ON l.entry_id=e.id"
+        " WHERE l.account_id=? AND e.status IN ('posted','pending') AND e.tx_date<=? AND e.id NOT IN (SELECT s.entry_id FROM statement_lines s"
         "   JOIN statements st ON st.id=s.statement_id JOIN bank_accounts b ON b.id=st.bank_account_id"
         "   WHERE s.entry_id IS NOT NULL AND b.account_id=l.account_id)"
         " GROUP BY e.id HAVING SUM(l.debit_cents-l.credit_cents)=?"
-        " ORDER BY ABS(julianday(e.tx_date)-julianday(?)), e.id LIMIT 3",
-        (account_id, amount, near))]
+        " ORDER BY ABS(julianday(e.tx_date)-julianday(?)), e.id",
+        (account_id, through, amount, near))]
+    text = description.lower()
+    # Reversed pairs stay matchable (a bounced deposit has two bank lines) but are offered last.
+    return sorted(found, key=lambda e: (bool(e["reversed_by"] or e["reversal_of"]),
+                                        not (e["payee"] and e["payee"].lower() in text)))
 
 
 def reconciliation(con, ent, statement_id) -> dict:
@@ -278,8 +295,9 @@ def reconciliation(con, ent, statement_id) -> dict:
                          " LEFT JOIN entries e ON e.id=l.entry_id WHERE l.statement_id=? ORDER BY l.tx_date,l.id",
                          (statement_id,)):
         d = dict(r)
-        d["cleared"] = d["entry_status"] == "posted" and not d["reversed_by"]
-        d["candidates"] = [] if d["entry_id"] else _candidates(con, s["account_id"], d["amount_cents"], d["tx_date"])
+        d["cleared"] = d["entry_status"] == "posted" or not d["amount_cents"]
+        d["candidates"] = [] if d["entry_id"] else _candidates(
+            con, s["account_id"], d["amount_cents"], d["tx_date"], d["description"], s["period_end"])
         lines.append(d)
     gl = con.execute("SELECT COALESCE(SUM(l.debit_cents-l.credit_cents),0) FROM lines l JOIN entries e"
                      " ON e.id=l.entry_id WHERE l.account_id=? AND e.status='posted' AND e.tx_date<=?",
@@ -289,16 +307,18 @@ def reconciliation(con, ent, statement_id) -> dict:
     # if it is not, the difference below shows it and the reconciliation cannot close.
     first = con.execute("SELECT MIN(period_start) FROM statements WHERE bank_account_id=?",
                         (s["bank_account_id"],)).fetchone()[0]
-    outstanding = [dict(r) for r in con.execute(
-        "SELECT e.doc_num,e.tx_date,e.payee,e.memo,SUM(l.debit_cents-l.credit_cents) AS amount_cents"
-        " FROM entries e JOIN lines l ON l.entry_id=e.id LEFT JOIN entries r ON r.id=e.reversed_by"
-        " WHERE l.account_id=? AND e.status='posted' AND e.tx_date BETWEEN ? AND ? AND e.entry_type<>'opening'"
-        " AND NOT (e.reversed_by IS NOT NULL AND r.tx_date<=?)"
-        " AND NOT (e.reversal_of IS NOT NULL)"
-        " AND e.id NOT IN (SELECT sl.entry_id FROM statement_lines sl JOIN statements st ON st.id=sl.statement_id"
-        "   WHERE sl.entry_id IS NOT NULL AND st.bank_account_id=? AND st.period_end<=?)"
-        " GROUP BY e.id ORDER BY e.tx_date",
-        (s["account_id"], first, s["period_end"], s["period_end"], s["bank_account_id"], s["period_end"]))]
+    shown = {r[0] for r in con.execute(
+        "SELECT sl.entry_id FROM statement_lines sl JOIN statements st ON st.id=sl.statement_id"
+        " WHERE sl.entry_id IS NOT NULL AND st.bank_account_id=? AND st.period_end<=?",
+        (s["bank_account_id"], s["period_end"]))}
+    waiting = {r["id"]: dict(r) for r in con.execute(
+        "SELECT e.id,e.doc_num,e.tx_date,e.payee,e.memo,e.reversal_of,SUM(l.debit_cents-l.credit_cents) AS amount_cents"
+        " FROM entries e JOIN lines l ON l.entry_id=e.id WHERE l.account_id=? AND e.status='posted'"
+        " AND e.tx_date BETWEEN ? AND ? AND e.entry_type<>'opening' GROUP BY e.id ORDER BY e.tx_date",
+        (s["account_id"], first, s["period_end"])) if r["id"] not in shown}
+    # An entry and its reversal that the bank never saw cancel out; leave both off the list.
+    unseen_pairs = {x for e in waiting.values() if e["reversal_of"] in waiting for x in (e["id"], e["reversal_of"])}
+    outstanding = [e for i, e in waiting.items() if i not in unseen_pairs]
     out_total = sum(o["amount_cents"] for o in outstanding)
     difference = s["closing_cents"] - (gl - out_total)
     unmatched = sum(1 for ln in lines if not ln["cleared"])
@@ -315,7 +335,7 @@ def _open_line(con, ent, line_id) -> dict:
     s = _statement(con, ent, ln["statement_id"])
     if s["reconciled_at"]:
         raise BooksError("that statement is already reconciled", 409)
-    return {**dict(ln), "account_number": s["number"], "gl_account_id": s["account_id"]}
+    return {**dict(ln), "account_number": s["number"], "gl_account_id": s["account_id"], "through": s["period_end"]}
 
 
 def categorize_line(con, actor, ent, line_id, account_ref, memo="", submit=True) -> int:
@@ -343,11 +363,25 @@ def match_line(con, actor, ent, line_id, entry_id=None) -> None:
     require(actor, "preparer")
     ln = _open_line(con, ent, line_id)
     if entry_id is not None and entry_id not in [
-            c["id"] for c in _candidates(con, ln["gl_account_id"], ln["amount_cents"], ln["tx_date"])]:
-        raise BooksError("that entry does not move this bank account by the same amount, or is already matched")
+            c["id"] for c in _candidates(con, ln["gl_account_id"], ln["amount_cents"], ln["tx_date"], through=ln["through"])]:
+        raise BooksError("that entry does not move this bank account by the same amount, is dated after the"
+                         " statement, or is already matched")
     con.execute("UPDATE statement_lines SET entry_id=? WHERE id=?", (entry_id, line_id))
     audit(con, actor, ent["id"], "statement.match" if entry_id else "statement.unmatch",
           f"statement:{ln['statement_id']}", line=line_id, entry=entry_id)
+
+
+def delete_statement(con, actor, ent, statement_id) -> None:
+    """Remove a wrongly imported statement. Entries it created stay, and can be matched again."""
+    require(actor, "approver")
+    require_human(actor, "removing a statement")
+    s = _statement(con, ent, statement_id)
+    if s["reconciled_at"]:
+        raise BooksError("a reconciled statement cannot be removed", 409)
+    con.execute("DELETE FROM statement_lines WHERE statement_id=?", (statement_id,))
+    con.execute("DELETE FROM statements WHERE id=?", (statement_id,))
+    audit(con, actor, ent["id"], "statement.delete", f"statement:{statement_id}", account=s["number"],
+          opening=s["opening_cents"], closing=s["closing_cents"])
 
 
 def close_reconciliation(con, actor, ent, statement_id) -> None:

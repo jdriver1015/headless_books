@@ -99,6 +99,21 @@ batch that another person approves or rejects as a whole. Agents cannot import.
 - Unapplied customer or vendor credits must be applied in QuickBooks first.
 - The fiscal year is assumed to be the calendar year.
 
+## Who cannot approve
+
+Besides the preparer: whoever set up the recurring entry or bank rule behind it, and whoever created an agent or
+issued its key, for that agent's entries. Admins are still trusted, since they manage users and passwords.
+
+## Try it with a practice company
+
+```
+python tests/simulation.py practice
+```
+
+builds two months of invented activity for a sample apartment property, checks the reports against its own
+figures, and leaves a partial December bank file to import by hand. Then set `BOOKS_DB=practice/books.db` and
+serve. Users `alex`, `priya`, `kim` and `sam`, password `test-only-password`.
+
 ## Before using it for real books
 
 - There is no importer for the earlier ledger. The QuickBooks importer has not yet been run on a real export.
@@ -107,6 +122,8 @@ batch that another person approves or rejects as a whole. Agents cannot import.
 - Back up with `python -m books backup <new-file>`. Anyone who can write to the database file can get around
   the controls, so restrict access to it.
 - The first statement imported for a bank account assumes earlier activity is within its opening balance.
+- A bank line matches exactly one entry. One deposit covering several receipts cannot be matched yet.
+- A rejected QuickBooks import leaves the imported chart of accounts in place.
 - Not built: standalone customer or vendor credits, sales tax, multiple currencies, intercompany
   eliminations, payment sending (payments are records only).
 

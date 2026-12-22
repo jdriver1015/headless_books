@@ -63,10 +63,31 @@ def _year_back(d) -> str:
         return x.replace(year=x.year - 1, day=28).isoformat()
 
 
+def _closed_balances(con, ent, accounts, as_of):
+    """Balances with prior years closed: income accounts show this year only, and earlier results sit
+    in retained earnings. Returns (balances, prior-year result not yet placed in any account)."""
+    bal = dict(_balances(con, ent, end=as_of))
+    prior = _balances(con, ent, end=f"{int(as_of[:4]) - 1}-12-31")
+    carried = 0  # debits less credits
+    for a in accounts:
+        if a["type"] in ("revenue", "expense") and prior.get(a["id"]):
+            bal[a["id"]] = bal.get(a["id"], 0) - prior[a["id"]]
+            carried += prior[a["id"]]
+    retained = next((a["id"] for a in accounts if a["subtype"] == "retained_earnings"), None)
+    if retained and carried:
+        bal[retained] = bal.get(retained, 0) + carried
+        carried = 0
+    return bal, carried
+
+
 def trial_balance(con, ent, as_of):
-    bal = _balances(con, ent, end=as_of)
+    accounts = _accounts(con, ent)
+    bal, carried = _closed_balances(con, ent, accounts, as_of)
     rows, dr, cr = [], 0, 0
-    for a in _accounts(con, ent):
+    if carried:
+        dr, cr = max(carried, 0), max(-carried, 0)
+        rows.append(row(number="", name="Prior years' earnings", debit=dr or None, credit=cr or None))
+    for a in accounts:
         v = bal.get(a["id"], 0)
         if not v:
             continue
@@ -250,14 +271,29 @@ def _income_rows(accounts, sets, keys):
     return rows
 
 
+def _month_end(d: dt.date) -> bool:
+    return (d + dt.timedelta(days=1)).day == 1
+
+
+def _shift(d: dt.date, months: int) -> dt.date:
+    """Move by whole months; a month-end stays a month-end."""
+    y, m = divmod(d.year * 12 + d.month - 1 + months, 12)
+    first_next = dt.date(y + (m + 1) // 12, (m + 1) % 12 + 1, 1)
+    last = (first_next - dt.timedelta(days=1)).day
+    return dt.date(y, m + 1, last if _month_end(d) else min(d.day, last))
+
+
 def income_statement(con, ent, start, end, compare=None):
     sets, cols = [_balances(con, ent, start, end)], [col("v0", f"{start} to {end}")]
+    first, last = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
     if compare == "prior_period":
-        length = (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days
         pe = _day(start)
-        ps = _day(pe, -length)
+        if first.day == 1 and _month_end(last):
+            ps = _shift(first, -((last.year - first.year) * 12 + last.month - first.month + 1)).isoformat()
+        else:
+            ps = _day(pe, -(last - first).days)
     elif compare == "prior_year":
-        ps, pe = _year_back(start), _year_back(end)
+        ps, pe = _shift(first, -12).isoformat(), _shift(last, -12).isoformat()
     else:
         ps = None
     if ps:
@@ -294,7 +330,8 @@ def cash_flow(con, ent, start, end):
     accounts = _accounts(con, ent)
     opening_adj = {r[0]: r[1] for r in con.execute(
         "SELECT l.account_id, SUM(l.debit_cents-l.credit_cents) FROM lines l JOIN entries e ON e.id=l.entry_id"
-        " WHERE e.entity_id=? AND e.status='posted' AND e.entry_type='opening' AND e.tx_date BETWEEN ? AND ?"
+        " WHERE e.entity_id=? AND e.status='posted' AND e.tx_date BETWEEN ? AND ? AND (e.entry_type='opening'"
+        "  OR e.reversal_of IN (SELECT id FROM entries WHERE entry_type='opening'))"
         " GROUP BY l.account_id", (ent["id"], start, end))}
     move = _balances(con, ent, start, end)
     move = {k: v - opening_adj.get(k, 0) for k, v in move.items()}
@@ -333,7 +370,11 @@ def general_ledger(con, ent, start, end, account=None):
     if account:
         wanted = core.account(con, ent, account)["id"]
         accounts = [a for a in accounts if a["id"] == wanted]
-    before = _balances(con, ent, end=_day(start))
+    before, _ = _closed_balances(con, ent, _accounts(con, ent), _day(start))
+    if start.endswith("-01-01"):  # a new year: income accounts begin at zero
+        before, _ = _closed_balances(con, ent, _accounts(con, ent), start[:4] + "-01-01")
+        for k, v in _balances(con, ent, start, start).items():
+            before[k] = before.get(k, 0) - v
     rows = []
     for a in accounts:
         lines = con.execute(

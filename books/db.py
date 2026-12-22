@@ -120,6 +120,13 @@ CREATE TABLE IF NOT EXISTS bank_rules(
   id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL REFERENCES entities(id), contains TEXT NOT NULL,
   account_id INTEGER NOT NULL REFERENCES accounts(id), memo TEXT NOT NULL DEFAULT '');
 
+-- People who shaped an entry without typing it, and people who control an agent. Neither may approve.
+CREATE TABLE IF NOT EXISTS contributors(entry_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  PRIMARY KEY(entry_id, user_id));
+CREATE TABLE IF NOT EXISTS agent_owners(agent_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  PRIMARY KEY(agent_id, user_id));
+CREATE TABLE IF NOT EXISTS rule_authors(rule_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL);
+
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
   BEGIN SELECT RAISE(ABORT,'the audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
@@ -175,9 +182,14 @@ def session(write: bool = False):
         con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield con
         con.execute("COMMIT")
-    except BaseException:
+    except BaseException as exc:
         if con.in_transaction:
             con.execute("ROLLBACK")
+        after = getattr(exc, "after_rollback", None)
+        if after:  # e.g. recording a wrong password, which must survive the rollback
+            con.execute("BEGIN IMMEDIATE")
+            after(con)
+            con.execute("COMMIT")
         raise
     finally:
         con.close()
