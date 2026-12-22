@@ -1,0 +1,13 @@
+manifest_version: 2
+name: headless_books
+label: "Headless Books"
+version: 0.1.0
+description: "QuickBooks Basic / Quicken-style front end on the headless_books.db ledger: chart of accounts, bank register, reconciliation (zero-residual close gate), and reports, plus a preview-to-Post journal-entry gate. Read-only v1; every write goes through post.py --execute after a full preview."
+author: "Westcreek Accounting (Coder)"
+license: MIT
+requires_hermes: ">=0.22"
+tags:
+  - accounting
+  - ledger
+  - dashboard
+config_schema: {}

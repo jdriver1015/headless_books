@@ -1,0 +1,12 @@
+{
+  "name": "headless_books",
+  "label": "Headless Books",
+  "description": "COA / bank register / reconciliation / reports front end on headless_books.db, with a preview-to-Post gate.",
+  "icon": "BookOpen",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/headless_books",
+    "hidden": false
+  },
+  "api": "plugin_api.py"
+}
