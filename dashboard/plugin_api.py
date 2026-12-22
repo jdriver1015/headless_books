@@ -12,7 +12,7 @@ $10,000) are re-checked in `_escalation_reasons` on EVERY post, never only in
 the UI. `PHASE6_APPROVER_TOKEN` is read from the environment at post time,
 never stored or auto-filled by the plugin.
 """
-from __future__ import annotations
+from typing import Literal
 
 import hashlib
 import json
@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 
 router = APIRouter()
 
-DB_PATH = os.environ.get("HEADLESS_BOOKS_DB", "/opt/data/ledger/headless_books.db")
+DB_PATH = os.environ.get("HEADLESS_BOOKS_DB", "/opt/data/ledger/headless_books_test.db")
 LEDGER = "/opt/data/ledger"
 BACKUP_ROOT = "/opt/data/backups/db"
 
@@ -523,3 +523,558 @@ def bank_rec_close(entity: str = Query(...), period: str = Query(...)):
     return {"close_exit": r.returncode,
             "output": (r.stdout + r.stderr).strip(),
             "note": "bank.py close enforces the zero-residual hard refusal"}
+
+
+# ---------------------------------------------------------------------------
+# READ: Entities list (for company switcher)
+# ---------------------------------------------------------------------------
+@router.get("/entities")
+def entities():
+    """List every entity the books cover (so the UI can switch companies)."""
+    con = _con()
+    try:
+        rows = con.execute(
+            "SELECT id, short_name, legal_name FROM entities ORDER BY id"
+        ).fetchall()
+        ba_counts = {r["entity_id"]: r["c"] for r in con.execute(
+            "SELECT entity_id, count(*) c FROM bank_accounts GROUP BY entity_id"
+        ).fetchall()}
+        cash_counts = {r["entity_id"]: r["c"] for r in con.execute(
+            "SELECT ba.entity_id, count(*) c FROM bank_accounts ba "
+            "JOIN accounts a ON a.id=ba.account_id "
+            "WHERE a.type='Bank' GROUP BY ba.entity_id"
+        ).fetchall()}
+        out = []
+        for r in rows:
+            out.append({
+                "id": r["id"], "short_name": r["short_name"],
+                "legal_name": r["legal_name"],
+                "bank_account_count": ba_counts.get(r["id"], 0),
+                "is_cash_holder": cash_counts.get(r["id"], 0) > 0,
+            })
+        return {"count": len(out), "entities": out}
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# READ: Dashboard summary
+# ---------------------------------------------------------------------------
+@router.get("/dashboard")
+def dashboard(entity: str = Query("crcapital"), as_of: str = Query("2026-12-31")):
+    """One-screen overview: cash on hand, period P&L, recent activity, reconciliation status."""
+    con = _con()
+    try:
+        e = con.execute(
+            "SELECT id, short_name, legal_name FROM entities "
+            "WHERE short_name=? OR CAST(id AS TEXT)=?", (entity, entity)
+        ).fetchone()
+        if not e:
+            raise HTTPException(404, f"unknown entity {entity!r}")
+        eid = e["id"]
+        # Bank balances (per bank_account), sign-flipped by normal_side
+        bank_rows = con.execute("""
+            SELECT ba.id, ba.account_id, ba.mask, ba.institution, a.name,
+                   COALESCE((
+                       SELECT SUM(CASE WHEN a.normal_side='debit'
+                                      THEN l.debit_cents - l.credit_cents
+                                      ELSE l.credit_cents - l.debit_cents END)
+                         FROM je_lines l
+                         JOIN journal_entries j ON j.id=l.je_id
+                        WHERE l.account_id=ba.account_id
+                          AND j.status='posted' AND j.reversal_of_id IS NULL
+                          AND j.tx_date <= ?
+                   ), 0) AS balance_cents
+              FROM bank_accounts ba JOIN accounts a ON a.id=ba.account_id
+             WHERE ba.entity_id=? ORDER BY ba.id
+        """, (as_of, eid)).fetchall()
+        cash_on_hand = sum(r["balance_cents"] for r in bank_rows)
+        # P&L YTD: net of Revenue - Expenses (sign-flipped by type)
+        ytd = con.execute("""
+            SELECT COALESCE(SUM(
+                CASE WHEN a.type='Revenue' THEN l.credit_cents - l.debit_cents
+                     WHEN a.type='Expense' THEN l.debit_cents - l.credit_cents
+                     ELSE 0 END
+            ), 0) AS net
+              FROM je_lines l
+              JOIN journal_entries j ON j.id=l.je_id
+              JOIN accounts a ON a.id=l.account_id
+             WHERE j.entity_id=? AND j.status='posted' AND j.reversal_of_id IS NULL
+               AND a.type IN ('Revenue','Expense')
+               AND substr(j.tx_date,1,4) = substr(?,1,4)
+        """, (eid, as_of)).fetchone()["net"]
+        # Recent journal entries
+        recent = con.execute("""
+            SELECT j.id, j.doc_num, j.tx_date, j.entry_type, j.payee, j.memo,
+                   COALESCE(SUM(l.debit_cents),0) AS debit_total
+              FROM journal_entries j
+              LEFT JOIN je_lines l ON l.je_id=j.id
+             WHERE j.entity_id=? AND j.status='posted' AND j.reversal_of_id IS NULL
+             GROUP BY j.id ORDER BY j.tx_date DESC, j.id DESC LIMIT 8
+        """, (eid,)).fetchall()
+        # Reconciliation status for the latest closed period
+        rec_rows = con.execute("""
+            SELECT br.bank_account_id, br.period, br.status, br.residual_cents
+              FROM bank_recs br
+             WHERE br.entity_id=? ORDER BY br.period DESC, br.id DESC
+        """, (eid,)).fetchall()
+        periods = {}
+        for r in rec_rows:
+            d = periods.setdefault(r["period"], {"period": r["period"], "open":0,"closed":0,"reopened":0})
+            d[r["status"]] = d.get(r["status"],0)+1
+        rec_summary = sorted(periods.values(), reverse=True)[:4]
+        return {
+            "entity": dict(e), "as_of": as_of,
+            "cash_on_hand_cents": cash_on_hand,
+            "cash_on_hand": _money(cash_on_hand),
+            "ytd_net_cents": ytd,
+            "ytd_net": _money(ytd),
+            "bank_accounts": [{
+                "id": r["id"], "account_id": r["account_id"],
+                "name": r["name"], "mask": r["mask"], "institution": r["institution"],
+                "balance_cents": r["balance_cents"],
+                "balance": _money(r["balance_cents"]),
+            } for r in bank_rows],
+            "recent_activity": [{
+                "id": r["id"], "doc_num": r["doc_num"], "tx_date": r["tx_date"],
+                "entry_type": r["entry_type"], "payee": r["payee"] or "",
+                "memo": r["memo"] or "", "amount": _money(r["debit_total"]),
+            } for r in recent],
+            "reconciliation": rec_summary,
+        }
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# READ: Bank account list for entity
+# ---------------------------------------------------------------------------
+@router.get("/bank-accounts")
+def bank_accounts(entity: str = Query(...)):
+    con = _con()
+    try:
+        e = con.execute(
+            "SELECT id, short_name FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?",
+            (entity, entity)
+        ).fetchone()
+        if not e:
+            raise HTTPException(404, f"unknown entity {entity!r}")
+        rows = con.execute("""
+            SELECT ba.id, ba.account_id, ba.mask, ba.institution, a.name AS acct_name,
+                   a.normal_side, a.type,
+                   (SELECT count(*) FROM statements s WHERE s.bank_account_id=ba.id) AS statement_count,
+                   (SELECT count(*) FROM bank_recs br WHERE br.bank_account_id=ba.id
+                    AND br.status='closed') AS closed_rec_count
+              FROM bank_accounts ba JOIN accounts a ON a.id=ba.account_id
+             WHERE ba.entity_id=? ORDER BY ba.id
+        """, (e["id"],)).fetchall()
+        return {"entity": dict(e), "count": len(rows),
+                "bank_accounts": [dict(r) for r in rows]}
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# READ: Statement lines (uncategorized + categorized) for a statement
+# ---------------------------------------------------------------------------
+@router.get("/statements")
+def statements(entity: str = Query(...), bank_account_id: int = Query(...)):
+    """List statements for a bank account, newest first."""
+    con = _con()
+    try:
+        rows = con.execute("""
+            SELECT s.id, s.period_start, s.period_end, s.opening_cents, s.closing_cents,
+                   s.source_file, s.imported_at,
+                   (SELECT COUNT(*) FROM statement_lines WHERE statement_id=s.id) AS line_count,
+                   (SELECT COALESCE(SUM(amount_cents),0) FROM statement_lines WHERE statement_id=s.id) AS movement_cents,
+                   (SELECT residual_cents FROM bank_recs WHERE statement_id=s.id ORDER BY id LIMIT 1) AS residual_cents,
+                   (SELECT status FROM bank_recs WHERE statement_id=s.id ORDER BY id LIMIT 1) AS rec_status
+              FROM statements s
+              JOIN bank_accounts ba ON ba.id=s.bank_account_id
+             WHERE ba.entity_id=(SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?)
+               AND s.bank_account_id=? ORDER BY s.period_end DESC
+        """, (entity, entity, bank_account_id)).fetchall()
+        return {"bank_account_id": bank_account_id, "count": len(rows),
+                "statements": [{
+                    "id": r["id"], "period_start": r["period_start"], "period_end": r["period_end"],
+                    "opening_cents": r["opening_cents"], "closing_cents": r["closing_cents"],
+                    "movement_cents": r["movement_cents"], "residual_cents": r["residual_cents"],
+                    "rec_status": r["rec_status"], "source_file": r["source_file"],
+                    "imported_at": r["imported_at"], "line_count": r["line_count"],
+                    "opening": _money(r["opening_cents"]), "closing": _money(r["closing_cents"]),
+                    "movement": _money(r["movement_cents"]),
+                } for r in rows]}
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# READ: Statement lines with categorization drafts
+# ---------------------------------------------------------------------------
+@router.get("/statements/{statement_id}/lines")
+def statement_lines(statement_id: int):
+    """Statement lines + any categorization draft (stored in statement_lines.memo
+    as 'cat:<account_id>' when set). The Categorize screen writes this back."""
+    con = _con()
+    try:
+        stmt = con.execute("SELECT * FROM statements WHERE id=?", (statement_id,)).fetchone()
+        if not stmt:
+            raise HTTPException(404, f"unknown statement_id {statement_id}")
+        rows = con.execute("""
+            SELECT id, tx_date, ref, description, amount_cents, running_cents, cleared
+              FROM statement_lines WHERE statement_id=? ORDER BY tx_date, id
+        """, (statement_id,)).fetchall()
+        return {"statement": dict(stmt),
+                "lines": [{
+                    "id": r["id"], "tx_date": r["tx_date"], "ref": r["ref"],
+                    "description": r["description"], "amount_cents": r["amount_cents"],
+                    "running_cents": r["running_cents"], "cleared": r["cleared"],
+                } for r in rows]}
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# WRITE: Import a statement CSV (bank.py import --execute, gated by preview)
+# ---------------------------------------------------------------------------
+class ImportBody(BaseModel):
+    bank_account_id: int
+    period_start: str
+    period_end: str
+    opening_cents: int
+    closing_cents: int
+    csv_text: str = Field(..., description="normalized CSV (Date,Description,Amount)")
+    source_file: str = "upload.csv"
+
+
+def _hash_csv(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@router.post("/statements/import-preview")
+def statements_import_preview(body: ImportBody):
+    """Compute the same numbers bank.py import would compute, return them as a
+    preview. NO file is written, NO row is inserted."""
+    if not body.csv_text.strip():
+        raise HTTPException(422, "csv_text is empty")
+    rows = []
+    import csv, io
+    reader = csv.DictReader(io.StringIO(body.csv_text))
+    for r in reader:
+        try:
+            amt = float(r["Amount"])
+        except (KeyError, ValueError):
+            continue
+        rows.append({"tx_date": r.get("Date","").strip(),
+                     "description": (r.get("Description") or "").strip(),
+                     "amount_cents": int(round(amt*100))})
+    if not rows:
+        raise HTTPException(422, "csv produced no parseable rows")
+    movement = sum(r["amount_cents"] for r in rows)
+    residual = body.opening_cents + movement - body.closing_cents
+    sha = _hash_csv(body.csv_text)
+    payload = body.model_dump()
+    payload["movement_cents"] = movement
+    payload["line_count"] = len(rows)
+    pid = _canonical(payload)
+    _PREVIEWS[pid] = {
+        "preview_id": pid,
+        "kind": "statement_import",
+        "entity_id": None,
+        "preview_lines": rows,
+        "payload": payload,
+        "residual_cents": residual,
+        "confirm_phrase": f"I approve importing {len(rows)} lines; residual={residual} cents.",
+        "bank_account_id": body.bank_account_id,
+        "period": body.period_end[:7],
+        "doc_num": None,
+    }
+    return {"preview_id": pid, "line_count": len(rows), "movement_cents": movement,
+            "residual_cents": residual,
+            "preview_lines": rows[:10],
+            "note": "preview only; Post requires preview_id + confirm_phrase + approver",
+            "post_enabled": False}
+
+
+@router.post("/statements/import-post")
+def statements_import_post(preview_id: str, confirm_phrase: str,
+                          approver: str, approver_token: str = ""):
+    meta = _PREVIEWS.get(preview_id)
+    if not meta or meta.get("kind") != "statement_import":
+        raise HTTPException(403, "unknown preview_id")
+    if confirm_phrase != meta["confirm_phrase"]:
+        raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
+    p = meta["payload"]
+    # Escalation re-check: if ANY line is >=$10k, the approver_token is required.
+    big = [r for r in meta["preview_lines"] if abs(r["amount_cents"]) >= _ESCALATION_CENTS]
+    if big:
+        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
+        if not token or approver_token != token:
+            raise HTTPException(403, f"ESCALATE: {len(big)} line(s) >= $10k; approver token required")
+    # Write the CSV to a temp file the bank.py subprocess will read.
+    tmpdir = "/tmp/hb_imports"
+    os.makedirs(tmpdir, exist_ok=True)
+    tmpcsv = f"{tmpdir}/{meta['preview_id'][:16]}.csv"
+    with open(tmpcsv, "w") as f:
+        f.write(p["csv_text"])
+    # Named backup BEFORE the write
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_import"
+    os.makedirs(bdir, exist_ok=True)
+    bpath = f"{bdir}/headless_books_test.db.backup"
+    shutil.copy2(DB_PATH, bpath)
+    argv = [sys.executable, f"{LEDGER}/bank.py", "import",
+            "--file", tmpcsv,
+            "--bank-account-id", str(p["bank_account_id"]),
+            "--period-start", p["period_start"], "--period-end", p["period_end"],
+            "--opening-cents", str(p["opening_cents"]),
+            "--closing-cents", str(p["closing_cents"]),
+            "--source-file", p.get("source_file") or os.path.basename(tmpcsv),
+            "--execute"]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    try: os.remove(tmpcsv)
+    except OSError: pass
+    if r.returncode != 0:
+        raise HTTPException(500, f"bank.py import refused: {r.stderr[-500:] or r.stdout[-500:]}")
+    _PREVIEWS.pop(preview_id, None)
+    return {"imported": True, "backup_path": bdir, "bank_py_output": r.stdout.strip(),
+            "note": "write went through bank.py import --execute; plugin never writes SQLite directly"}
+
+
+# ---------------------------------------------------------------------------
+# WRITE: Categorize a statement's lines into a single composite JE batch.
+# Each line picks an account_id + (dr/cr) side. Sum of debits must equal sum
+# of credits. The composite JE has 1 line to the bank account (cleared=true
+# aggregate) + N lines to the chosen accounts. Preview-only by default.
+# ---------------------------------------------------------------------------
+class CatLine(BaseModel):
+    statement_line_id: int
+    account_id: int
+    side: Literal["debit","credit"]
+    memo: str = ""
+
+
+class CategorizeBody(BaseModel):
+    entity: str
+    statement_id: int
+    tx_date: str = Field("", description="defaults to latest line's tx_date")
+    payee: str = ""
+    memo: str = ""
+    by: str = "console"
+    source: str = "console"
+    lines: list[CatLine]
+
+
+def _build_batch_je(stmt_rows, lines_by_id):
+    """Returns (bank_debit_total, bank_credit_total, lines_for_je)."""
+    bank_d = 0
+    bank_c = 0
+    out_lines = []
+    for sid, group in lines_by_id.items():
+        # All statement lines for the same source line are 1 row here, so
+        # for v1 each line maps 1:1 to a JE line; aggregation happens across
+        # all lines below.
+        pass
+    return out_lines
+
+
+@router.post("/statements/categorize-preview")
+def categorize_preview(body: CategorizeBody):
+    """Build a draft JE for the categorized batch. NO write."""
+    con = _con()
+    try:
+        e = con.execute(
+            "SELECT id, short_name, legal_name FROM entities "
+            "WHERE short_name=? OR CAST(id AS TEXT)=?", (body.entity, body.entity)
+        ).fetchone()
+        if not e:
+            raise HTTPException(404, f"unknown entity {body.entity!r}")
+        eid = e["id"]
+        # Verify bank account
+        stmt = con.execute("""
+            SELECT s.*, ba.entity_id, ba.account_id AS bank_account_id_for_gl
+              FROM statements s JOIN bank_accounts ba ON ba.id=s.bank_account_id
+             WHERE s.id=?""", (body.statement_id,)).fetchone()
+        if not stmt:
+            raise HTTPException(404, "unknown statement_id")
+        if stmt["entity_id"] != eid:
+            raise HTTPException(403, "statement is for a different entity")
+        bank_acct = stmt["bank_account_id_for_gl"]
+        # Resolve the chosen accounts; aggregate to one JE line per account
+        agg = {}  # account_id -> [d, c, memo]
+        rendered = []
+        tx_dates = []
+        signed_amounts = []
+        for l in body.lines:
+            sl = con.execute("SELECT * FROM statement_lines WHERE id=?",
+                             (l.statement_line_id,)).fetchone()
+            if not sl or sl["statement_id"] != body.statement_id:
+                raise HTTPException(422, f"statement_line_id {l.statement_line_id} not in statement")
+            a = con.execute(
+                "SELECT id, qbo_id, name, normal_side, type FROM accounts "
+                "WHERE id=? AND entity_id=?", (l.account_id, eid)
+            ).fetchone()
+            if not a:
+                raise HTTPException(422, f"account_id {l.account_id} not in entity {body.entity}")
+            amt = abs(sl["amount_cents"])  # always positive on the category line; sign flows to bank leg
+            d = amt if l.side == "debit" else 0
+            c = amt if l.side == "credit" else 0
+            key = l.account_id
+            if key not in agg:
+                agg[key] = [0, 0, l.memo or ""]
+            agg[key][0] += d
+            agg[key][1] += c
+            rendered.append({
+                "statement_line_id": sl["id"], "tx_date": sl["tx_date"],
+                "description": sl["description"], "amount_cents": sl["amount_cents"],
+                "side": l.side, "account_id": a["id"], "account_qbo_id": a["qbo_id"],
+                "account_name": a["name"], "memo": l.memo,
+            })
+            tx_dates.append(sl["tx_date"])
+            signed_amounts.append(sl["amount_cents"])  # signed cents, used for bank leg
+        # Bank leg: signed movement (positive amount_cents -> Dr bank, negative -> Cr bank)
+        bank_movement = sum(sl_signed for sl_signed in signed_amounts)
+        lines_for_je = []
+        line_no = 1
+        for acct_id, (d, c, m) in agg.items():
+            a = con.execute(
+                "SELECT id, qbo_id, name FROM accounts WHERE id=?", (acct_id,)
+            ).fetchone()
+            if d == 0 and c == 0:
+                continue
+            lines_for_je.append({
+                "line_no": line_no, "account_id": a["id"],
+                "account_qbo_id": a["qbo_id"], "account_name": a["name"],
+                "debit_cents": d, "credit_cents": c, "memo": m,
+                "debit": _money(d) if d else "—", "credit": _money(c) if c else "—",
+            })
+            line_no += 1
+        # Bank line: debit positive (cash in), credit negative magnitude (cash out)
+        if bank_movement != 0:
+            bd = bank_movement if bank_movement > 0 else 0
+            bc = -bank_movement if bank_movement < 0 else 0
+            a = con.execute("SELECT id, qbo_id, name FROM accounts WHERE id=?",
+                            (bank_acct,)).fetchone()
+            lines_for_je.append({
+                "line_no": line_no, "account_id": a["id"],
+                "account_qbo_id": a["qbo_id"], "account_name": a["name"] + " (bank)",
+                "debit_cents": bd, "credit_cents": bc,
+                "memo": f"cleared bank lines for statement {body.statement_id}",
+                "debit": _money(bd) if bd else "—", "credit": _money(bc) if bc else "—",
+            })
+            line_no += 1
+        tot_d = sum(l["debit_cents"] for l in lines_for_je)
+        tot_c = sum(l["credit_cents"] for l in lines_for_je)
+        if tot_d != tot_c:
+            raise HTTPException(422, f"batch won't balance: debits {tot_d} != credits {tot_c}")
+        tx_date = body.tx_date or max(tx_dates)
+        # Escalation re-check
+        esc = _escalation_reasons(con, eid, [
+            {"account_id": l["account_id"], "debit_cents": l["debit_cents"], "credit_cents": l["credit_cents"]}
+            for l in lines_for_je
+        ])
+        payload = {
+            "kind": "categorize",
+            "entity_id": eid, "statement_id": body.statement_id,
+            "tx_date": tx_date, "payee": body.payee, "memo": body.memo,
+            "by": body.by, "source": body.source,
+            "lines": [{"account_id": l["account_id"], "debit_cents": l["debit_cents"],
+                       "credit_cents": l["credit_cents"], "memo": l["memo"]}
+                      for l in lines_for_je],
+        }
+        pid = _canonical(payload)
+        doc_num = _next_doc_num(con, eid)
+        meta = {
+            "preview_id": pid,
+            "kind": "categorize",
+            "preview_lines": lines_for_je,
+            "rendered_lines": rendered,
+            "entity_id": eid, "entity": e["short_name"], "legal_name": e["legal_name"],
+            "tx_date": tx_date, "doc_num": doc_num,
+            "entry_type": "journal", "source": body.source, "by": body.by,
+            "payee": body.payee, "memo": body.memo or f"Categorize statement {body.statement_id}",
+            "total_debits": tot_d, "total_credits": tot_c, "diff": tot_d - tot_c,
+            "net_impact": _money(tot_d),
+            "escalation": bool(esc), "escalation_reasons": esc,
+            "confirm_phrase": f"I approve JE {doc_num} for {_money(tot_d)}.",
+            "payload": payload,
+        }
+        _PREVIEWS[pid] = meta
+        return {"preview_id": pid, "preview": meta, "post_enabled": False,
+                "note": "preview only; Post requires preview_id + confirm_phrase + approver"}
+    finally:
+        con.close()
+
+
+@router.post("/statements/categorize-post")
+def categorize_post(preview_id: str, confirm_phrase: str, approver: str,
+                   approver_token: str = ""):
+    """Post the categorized batch via post.py entry --execute."""
+    meta = _PREVIEWS.get(preview_id)
+    if not meta or meta.get("kind") != "categorize":
+        raise HTTPException(403, "unknown preview_id")
+    if _canonical(meta["payload"]) != preview_id:
+        raise HTTPException(403, "preview payload hash mismatch")
+    if confirm_phrase != meta["confirm_phrase"]:
+        raise HTTPException(403, f"confirm_phrase must equal {meta['confirm_phrase']!r}")
+    maker = meta["by"]
+    if approver == maker or not approver.strip():
+        raise HTTPException(403, "approver must differ from maker (maker-checker)")
+    con = _con()
+    try:
+        esc = _escalation_reasons(con, meta["entity_id"], meta["payload"]["lines"])
+    finally:
+        con.close()
+    if esc:
+        token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
+        if not token or approver_token != token:
+            raise HTTPException(403, "ESCALATE TO JIMMY: approver token required "
+                                     f"(reasons: {esc}); not auto-filled")
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_cat_post"
+    os.makedirs(bdir, exist_ok=True)
+    bpath = f"{bdir}/headless_books_test.db.backup"
+    shutil.copy2(DB_PATH, bpath)
+    argv = [sys.executable, f"{LEDGER}/post.py", "entry",
+            "--entity", str(meta["entity_id"]), "--date", meta["tx_date"],
+            "--doc", meta["doc_num"], "--source", meta["source"], "--by", maker]
+    if meta["payee"]:
+        argv += ["--payee", meta["payee"]]
+    if meta["memo"]:
+        argv += ["--memo", meta["memo"]]
+    for l in meta["payload"]["lines"]:
+        argv += ["--line", f'{l["account_id"]}|{l["debit_cents"]}|{l["credit_cents"]}|{l["memo"]}']
+    argv += ["--execute"]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    if r.returncode != 0:
+        raise HTTPException(500, f"post.py refused: {r.stderr[-500:] or r.stdout[-500:]}")
+    _PREVIEWS.pop(preview_id, None)
+    return {"posted": True, "doc_num": meta["doc_num"], "backup_path": bdir,
+            "post_output": r.stdout.strip(),
+            "note": "write went through post.py entry --execute"}
+
+
+# ---------------------------------------------------------------------------
+# WRITE: Reconciliation action (close a rec via bank.py rec/close)
+# ---------------------------------------------------------------------------
+@router.post("/statements/{statement_id}/rec-check")
+def rec_check(statement_id: int):
+    """Recompute residual for the statement's bank_account. Read-only; calls bank.py rec."""
+    con = _con()
+    try:
+        row = con.execute("""
+            SELECT br.id, ba.id AS ba_id, br.period
+              FROM bank_recs br JOIN bank_accounts ba ON ba.id=br.bank_account_id
+             WHERE br.statement_id=?
+        """, (statement_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "no bank_rec for that statement")
+    finally:
+        con.close()
+    argv = [sys.executable, f"{LEDGER}/bank.py", "rec",
+            "--bank-account-id", str(row["ba_id"]), "--period", row["period"]]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
+    return {"exit": r.returncode, "output": (r.stdout + r.stderr).strip()}
