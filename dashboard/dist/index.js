@@ -6,7 +6,22 @@
   'use strict';
   var API = '/api/plugins/headless_books';
   var PHASE6_TOKEN_PLACEHOLDER = 'PHASE6_APPROVER_TOKEN (vault)';
-  var root = document.getElementById('headless_books_root') || document.body;
+  var root = null;  // the element we render into; null while the tab is not shown
+  var SDK = window.__HERMES_PLUGIN_SDK__;
+  var PLUGINS = window.__HERMES_PLUGINS__;
+  // Hermes rejects /api/ calls without its session token; authedFetch adds it.
+  function request(url, init) {
+    return SDK && SDK.authedFetch ? SDK.authedFetch(url, init) : fetch(url, init);
+  }
+  function today() {
+    var d = new Date();
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+  // Post gate fields go in the body so the approver token never lands in a URL.
+  function gate(previewId, phrase, approver, token) {
+    return { method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ preview_id: previewId, confirm_phrase: phrase, approver: approver, approver_token: token }) };
+  }
 
   // ---- state ----------------------------------------------------------------
   var state = {
@@ -39,18 +54,20 @@
     if (state.entity && url.indexOf('entity=') === -1 && url.indexOf('bank_account_id=') === -1) {
       url += (url.indexOf('?')>=0 ? '&' : '?') + 'entity=' + state.entity;
     }
-    return fetch(url).then(function (r) {
+    return request(url).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     });
   }
   function showError(msg) {
     var b = el('div', 'hb-banner hb-error', '⚠ ' + msg);
+    if (!root) return;
     root.appendChild(b);
     setTimeout(function(){ b.remove(); }, 8000);
   }
   function showOk(msg) {
     var b = el('div', 'hb-banner hb-ok', '✓ ' + msg);
+    if (!root) return;
     root.appendChild(b);
     setTimeout(function(){ b.remove(); }, 5000);
   }
@@ -58,7 +75,7 @@
   // ---- style ---------------------------------------------------------------
   var st = el('style');
   st.textContent = [
-    '.hb-shell{display:grid;grid-template-columns:200px 1fr;grid-template-rows:48px 1fr;height:100vh;font:13px/1.4 system-ui,var(--foreground);color:var(--foreground);background:var(--background)}',
+    '.hb-shell{display:grid;grid-template-columns:200px 1fr;grid-template-rows:48px 1fr;height:100%;min-height:80vh;font:13px/1.4 system-ui,var(--foreground);color:var(--foreground);background:var(--background)}',
     '.hb-header{grid-column:1/3;display:flex;align-items:center;gap:12px;padding:0 16px;border-bottom:1px solid var(--border);background:var(--card)}',
     '.hb-header h1{margin:0;font-size:14px;font-weight:600}',
     '.hb-header .hb-spacer{flex:1}',
@@ -102,7 +119,6 @@
     '.hb-form-row{margin:6px 0}',
     '.hb-tabs-inline{display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap}',
   ].join('\n');
-  root.appendChild(st);
 
   // ---- shell ----------------------------------------------------------------
   function shell() {
@@ -240,12 +256,12 @@
         var o = el('option'); o.value = ba.id; o.textContent = ba.institution + ' • ' + ba.acct_name;
         baSel.appendChild(o);
       });
-      var periodStart = el('input', 'hb-input'); periodStart.type='date'; periodStart.value='2026-09-01';
-      var periodEnd = el('input', 'hb-input'); periodEnd.type='date'; periodEnd.value='2026-09-30';
-      var opening = el('input', 'hb-input'); opening.placeholder='opening_cents'; opening.value='24000000';
-      var closing = el('input', 'hb-input'); closing.placeholder='closing_cents'; closing.value='417255000';
+      var periodStart = el('input', 'hb-input'); periodStart.type='date'; periodStart.value=today().slice(0,8)+'01';
+      var periodEnd = el('input', 'hb-input'); periodEnd.type='date'; periodEnd.value=today();
+      var opening = el('input', 'hb-input'); opening.placeholder='opening_cents';
+      var closing = el('input', 'hb-input'); closing.placeholder='closing_cents';
       var csvArea = el('textarea', 'hb-input'); csvArea.rows=6; csvArea.style.width='100%';
-      csvArea.placeholder='Date,Description,Amount\n2026-09-02,Texas DSL,-5000\n...';
+      csvArea.placeholder='Date,Description,Amount\nYYYY-MM-DD,Payee,-50.00\n...';
       var btn = el('button', 'hb-btn secondary', 'Preview import');
       btn.onclick = function () {
         previewImport(baSel.value, periodStart.value, periodEnd.value, opening.value, closing.value, csvArea.value);
@@ -268,7 +284,7 @@
       opening_cents: parseInt(openC, 10), closing_cents: parseInt(closeC, 10),
       csv_text: csvText, source_file: 'dashboard-import.csv',
     };
-    fetch(API + '/statements/import-preview', {
+    request(API + '/statements/import-preview', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify(body),
     }).then(function (r){ return r.json().then(function (j){ return {status:r.status, body:j}; }); })
@@ -293,7 +309,7 @@
       btn.onclick = function () {
         var approver = prompt('Approver (must differ from "console"):'); if (!approver) return;
         var token = ta.value;
-        fetch(API + '/statements/import-post?preview_id=' + p.preview_id + '&confirm_phrase=' + encodeURIComponent('I approve importing ' + p.line_count + ' lines; residual=0 cents.') + '&approver=' + encodeURIComponent(approver) + '&approver_token=' + encodeURIComponent(token), {method:'POST'})
+        request(API + '/statements/import-post', gate(p.preview_id, 'I approve importing ' + p.line_count + ' lines; residual=0 cents.', approver, token))
           .then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
           .then(function (out){ if (out.s>=400) showError(JSON.stringify(out.j)); else { showOk('Imported.'); wrap.remove(); render(); }})
           .catch(function (e){ showError(e.message); });
@@ -415,7 +431,7 @@
       return { statement_line_id: ln.id, account_id: c.account_id, side: c.side, memo: c.memo || '' };
     }).filter(Boolean);
     if (!lines.length) { showError('Pick an account on at least one line.'); return; }
-    fetch(API + '/statements/categorize-preview', {
+    request(API + '/statements/categorize-preview', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({entity: state.entity, statement_id: state.statementId, by: 'console', source: 'console', lines: lines}),
     }).then(function (r){ return r.json().then(function (j){ return {s:r.status, j:j}; }); })
@@ -458,7 +474,7 @@
     btn.onclick = function () {
       var approver = prompt('Approver:'); if (!approver) return;
       var confirm = prompt('Type exactly: ' + p.preview.confirm_phrase); if (!confirm) return;
-      fetch(API + '/statements/categorize-post?preview_id=' + p.preview_id + '&confirm_phrase=' + encodeURIComponent(confirm) + '&approver=' + encodeURIComponent(approver) + '&approver_token=' + encodeURIComponent(ta.value), {method:'POST'})
+      request(API + '/statements/categorize-post', gate(p.preview_id, confirm, approver, ta.value))
         .then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
         .then(function (out){
           if (out.s >= 400) showError(JSON.stringify(out.j));
@@ -472,7 +488,7 @@
   }
 
   function checkReconciliation() {
-    fetch(API + '/statements/' + state.statementId + '/rec-check', {method:'POST'})
+    request(API + '/statements/' + state.statementId + '/rec-check', {method:'POST'})
       .then(function (r){ return r.json(); })
       .then(function (j){
         var out = document.getElementById('rec-out');
@@ -547,9 +563,9 @@
     });
   }
   function renderSalesAging(main) {
-    api('/sales/aging?entity=' + state.entity + '&as_of=2026-12-31').then(function (d) {
+    api('/sales/aging?entity=' + state.entity + '').then(function (d) {
       var card = el('div', 'hb-card');
-      card.appendChild(el('h3', null, 'AR Aging as of 2026-12-31'));
+      card.appendChild(el('h3', null, 'AR Aging as of ' + d.as_of));
       var pre = el('pre'); pre.textContent = d.output || '(no output)';
       card.appendChild(pre);
       main.appendChild(card);
@@ -562,8 +578,8 @@
       var custs = rs[0].customers, accs = rs[1].accounts;
       var custSel = el('select', 'hb-input');
       custs.forEach(function (c) { var o=el('option'); o.value=c.id; o.textContent=c.name; custSel.appendChild(o); });
-      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
-      var rateInp = el('input', 'hb-input'); rateInp.type='number'; rateInp.value='25000';
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value=today();
+      var rateInp = el('input', 'hb-input'); rateInp.type='number';
       var qtyInp = el('input', 'hb-input'); qtyInp.type='number'; qtyInp.value='1';
       var accSel = el('select', 'hb-input');
       accs.filter(function(a){return a.active;}).forEach(function (a) { var o=el('option'); o.value=a.account_id; o.textContent=a.name + ' (' + a.type + ')'; accSel.appendChild(o); });
@@ -592,8 +608,8 @@
       custs.forEach(function (c) { var o=el('option'); o.value=c.id; o.textContent=c.name; custSel.appendChild(o); });
       var baSel = el('select', 'hb-input');
       bas.forEach(function (b) { var o=el('option'); o.value=b.id; o.textContent=b.acct_name + ' (' + b.institution + ')'; baSel.appendChild(o); });
-      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
-      var amtInp = el('input', 'hb-input'); amtInp.type='number'; amtInp.value='50000';
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value=today();
+      var amtInp = el('input', 'hb-input'); amtInp.type='number';
       var btn = el('button', 'hb-btn', 'Preview payment');
       btn.onclick = function () {
         var body = { entity: state.entity, customer_id: parseInt(custSel.value,10), amount_cents: parseInt(amtInp.value,10), bank_account_id: parseInt(baSel.value,10), date: dateInp.value, by: 'console' };
@@ -668,9 +684,9 @@
     });
   }
   function renderPurchasesAging(main) {
-    api('/purchases/aging?entity=' + state.entity + '&as_of=2026-12-31').then(function (d) {
+    api('/purchases/aging?entity=' + state.entity + '').then(function (d) {
       var card = el('div', 'hb-card');
-      card.appendChild(el('h3', null, 'AP Aging as of 2026-12-31 (' + d.count + ' vendors)'));
+      card.appendChild(el('h3', null, 'AP Aging as of ' + d.as_of + ' (' + d.count + ' vendors)'));
       if (!d.vendors.length) card.appendChild(el('div', 'hb-empty', 'No open AP.'));
       else {
         var t = el('table', 'hb-table');
@@ -698,9 +714,9 @@
       var vends = rs[0].vendors, accs = rs[1].accounts;
       var vSel = el('select', 'hb-input');
       vends.forEach(function (v) { var o=el('option'); o.value=v.id; o.textContent=v.name; vSel.appendChild(o); });
-      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
-      var dueInp = el('input', 'hb-input'); dueInp.type='date'; dueInp.value='2027-01-15';
-      var rateInp = el('input', 'hb-input'); rateInp.type='number'; rateInp.value='10000';
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value=today();
+      var dueInp = el('input', 'hb-input'); dueInp.type='date';
+      var rateInp = el('input', 'hb-input'); rateInp.type='number';
       var qtyInp = el('input', 'hb-input'); qtyInp.type='number'; qtyInp.value='1';
       var accSel = el('select', 'hb-input');
       accs.filter(function(a){return a.active;}).forEach(function (a) { var o=el('option'); o.value=a.account_id; o.textContent=a.name + ' (' + a.type + ')'; accSel.appendChild(o); });
@@ -728,8 +744,8 @@
       vends.forEach(function (v) { var o=el('option'); o.value=v.id; o.textContent=v.name; vSel.appendChild(o); });
       var baSel = el('select', 'hb-input');
       bas.forEach(function (b) { var o=el('option'); o.value=b.id; o.textContent=b.acct_name + ' (' + b.institution + ')'; baSel.appendChild(o); });
-      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value='2026-12-31';
-      var amtInp = el('input', 'hb-input'); amtInp.type='number'; amtInp.value='30000';
+      var dateInp = el('input', 'hb-input'); dateInp.type='date'; dateInp.value=today();
+      var amtInp = el('input', 'hb-input'); amtInp.type='number';
       var btn = el('button', 'hb-btn', 'Preview payment');
       btn.onclick = function () {
         var body = { entity: state.entity, vendor_id: parseInt(vSel.value,10), amount_cents: parseInt(amtInp.value,10), bank_account_id: parseInt(baSel.value,10), date: dateInp.value, by: 'console' };
@@ -769,8 +785,8 @@
     var old = document.getElementById('hb-report-out'); if (old) old.remove();
     var card = el('div', 'hb-card'); card.id = 'hb-report-out';
     card.appendChild(el('h3', null, label));
-    var yearInp = el('input', 'hb-input'); yearInp.type='number'; yearInp.value = '2026';
-    var monthInp = el('input', 'hb-input'); monthInp.type='number'; monthInp.value = '11';
+    var yearInp = el('input', 'hb-input'); yearInp.type='number'; yearInp.value = today().slice(0,4);
+    var monthInp = el('input', 'hb-input'); monthInp.type='number'; monthInp.value = String(Number(today().slice(5,7)));
     var fmtSel = el('select', 'hb-input');
     ['xlsx','pdf','both'].forEach(function (f) { var o=el('option'); o.value=f; o.textContent=f; fmtSel.appendChild(o); });
     var btn = el('button', 'hb-btn', 'Run report');
@@ -778,15 +794,15 @@
     btn.onclick = function () {
       out.innerHTML = '<div class="hb-muted">Running...</div>';
       var q = '?report=' + report + '&entity=' + state.entity + '&year=' + yearInp.value + '&month=' + monthInp.value + '&format=' + fmtSel.value;
-      fetch(API + '/reports/run' + q, {method:'POST'}).then(function (r){ return r.json(); }).then(function (j) {
+      request(API + '/reports/run' + q, {method:'POST'}).then(function (r){ return r.json(); }).then(function (j) {
         out.innerHTML = '';
         if (j.exit !== 0) { out.appendChild(el('div', 'hb-empty', 'exit=' + j.exit + (j.stderr ? ' stderr: ' + j.stderr : ''))); return; }
         if (!j.files || !j.files.length) { out.appendChild(el('div', 'hb-muted', 'No files produced.')); return; }
         var list = el('div');
         j.files.forEach(function (f) {
           var row = el('div', 'hb-form-row');
-          var a = el('a', 'hb-btn secondary'); a.href = f.download_url; a.textContent = 'Download ' + f.path.split('/').pop() + ' (' + (f.size/1024).toFixed(1) + ' KB)';
-          a.onclick = function (e) { e.preventDefault(); window.open(f.download_url, '_blank'); };
+          var a = el('a', 'hb-btn secondary'); a.href = f.download_url; a.textContent = 'Download ' + f.path.split(/[\\/]/).pop() + ' (' + (f.size/1024).toFixed(1) + ' KB)';
+          a.onclick = function (e) { e.preventDefault(); download(f); };
           row.appendChild(a);
           list.appendChild(row);
         });
@@ -801,9 +817,19 @@
     main.appendChild(card);
   }
 
+  function download(f) {
+    request(f.download_url).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.blob();
+    }).then(function (blob) {
+      var a = el('a'); a.href = URL.createObjectURL(blob); a.download = f.path.split(/[\\/]/).pop();
+      a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    }).catch(function (e) { showError(e.message); });
+  }
+
   // ---- generic preview->post helper ---------------------------------------
   function postGeneric(previewPath, postPath, body, extractPreview) {
-    fetch(API + previewPath, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})
+    request(API + previewPath, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})
       .then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
       .then(function (out) {
         if (out.s >= 400) { showError(JSON.stringify(out.j)); return; }
@@ -841,8 +867,7 @@
     btn.onclick = function () {
       var approver = prompt('Approver (not console):'); if (!approver) return;
       var confirm = prompt('Type exactly: ' + p.confirm_phrase); if (!confirm) return;
-      var q = '?preview_id=' + resp.preview_id + '&confirm_phrase=' + encodeURIComponent(confirm) + '&approver=' + encodeURIComponent(approver) + '&approver_token=' + encodeURIComponent(ta.value);
-      fetch(API + postPath + q, {method:'POST'}).then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
+      request(API + postPath, gate(resp.preview_id, confirm, approver, ta.value)).then(function (r){ return r.json().then(function (j){return {s:r.status, j:j};}); })
         .then(function (out){
           if (out.s >= 400) showError(JSON.stringify(out.j));
           else { showOk('Posted.'); wrap.remove(); render(); }
@@ -855,6 +880,7 @@
 
   // ---- bootstrap ------------------------------------------------------------
   function render() {
+    if (!root) return;
     var old = document.querySelector('.hb-shell'); if (old) old.remove();
     var main = shell();
     if (state.route === 'dashboard') renderDashboard(main);
@@ -865,6 +891,24 @@
     else if (state.route === 'purchases') renderPurchases(main);
     else if (state.route === 'reports') renderReports(main);
   }
-  api('/entities').then(function (d) { state.entityList = d.entities; render(); })
-    .catch(function (e) { root.appendChild(el('div', 'hb-empty', 'API not reachable: ' + e.message)); });
+  function mount(node) {
+    root = node;
+    root.appendChild(st);
+    api('/entities').then(function (d) { state.entityList = d.entities; render(); })
+      .catch(function (e) { if (root) root.appendChild(el('div', 'hb-empty', 'API not reachable: ' + e.message)); });
+  }
+
+  if (PLUGINS && SDK) {
+    PLUGINS.register('headless_books', function HeadlessBooks() {
+      var ref = SDK.React.useRef(null);
+      SDK.hooks.useEffect(function () {
+        var node = ref.current;
+        mount(node);
+        return function () { root = null; node.textContent = ''; };
+      }, []);
+      return SDK.React.createElement('div', { ref: ref });
+    });
+  } else {
+    mount(document.getElementById('headless_books_root') || document.body);  // standalone page
+  }
 })();

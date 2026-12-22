@@ -20,7 +20,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -33,8 +32,9 @@ from pydantic import BaseModel, Field
 router = APIRouter()
 
 DB_PATH = os.environ.get("HEADLESS_BOOKS_DB", "/opt/data/ledger/headless_books_test.db")
-LEDGER = "/opt/data/ledger"
-BACKUP_ROOT = "/opt/data/backups/db"
+LEDGER = os.environ.get("HEADLESS_BOOKS_LEDGER_DIR", "/opt/data/ledger")
+BACKUP_ROOT = os.environ.get("HEADLESS_BOOKS_BACKUP_DIR", "/opt/data/backups/db")
+DELIVERABLES = os.environ.get("HEADLESS_BOOKS_DELIVERABLES_DIR", "/opt/data/deliverables")
 
 # Escalation policy (locked by Jimmy via accountant):
 _ESCALATION_CENTS = 1_000_000  # $10,000.00
@@ -58,6 +58,35 @@ def _run_ledger(argv: list[str], timeout: int = 120) -> subprocess.CompletedProc
                           env={**os.environ, "HEADLESS_BOOKS_DB": DB_PATH})
 
 
+def _backup(label: str) -> str:
+    """Copy the books before a write. Each call gets its own folder, and SQLite's
+    backup API includes pages still in the WAL file (a plain file copy does not)."""
+    now = datetime.now()
+    bdir = f"{BACKUP_ROOT}/headless_books_{now:%Y-%m-%d_%H%M%S_%f}_pre_plugin_{label}"
+    os.makedirs(bdir)
+    bpath = f"{bdir}/headless_books.db.backup"
+    src, dst = _con(), sqlite3.connect(bpath)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    with open(bpath, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    with open(f"{bdir}/MANIFEST", "w") as f:
+        f.write(f"Backup created: {now.isoformat()}\nPurpose: pre-plugin {label}\n"
+                f"  source: {DB_PATH}\n  sha256: {digest}\n")
+    return bdir
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _this_month() -> str:
+    return _today()[:7]
+
+
 def _money(cents: int) -> str:
     try:
         v = float(cents) / 100.0
@@ -71,10 +100,11 @@ def _money(cents: int) -> str:
 # ---------------------------------------------------------------------------
 @router.get("/accounts")
 def accounts(entity: str = Query(..., description="short_name or numeric entity_id"),
-             as_of: str = Query("2026-12-31"),
+             as_of: str = Query(""),
              include_inactive: bool = Query(False)):
     """COA keyed by entity·account_id(qbo_id). Balance derived from posted,
     non-reversal je_lines up to as_of, sign-flipped per normal_side."""
+    as_of = as_of or _today()
     con = _con()
     try:
         e = con.execute("SELECT id, short_name, legal_name FROM entities "
@@ -127,9 +157,10 @@ def accounts(entity: str = Query(..., description="short_name or numeric entity_
 # READ: Bank Register
 # ---------------------------------------------------------------------------
 @router.get("/register")
-def register(bank_account_id: int = Query(...), period: str = Query("2026-08")):
+def register(bank_account_id: int = Query(...), period: str = Query("")):
     """Per bank_account_id: statement_lines (bank view) + posted je_lines hitting
     the account's account_id (book view), with running balance & cleared flag."""
+    period = period or _this_month()
     con = _con()
     try:
         ba = con.execute("""
@@ -195,7 +226,8 @@ def register(bank_account_id: int = Query(...), period: str = Query("2026-08")):
 # READ: Reconciliation + zero-residual close gate
 # ---------------------------------------------------------------------------
 @router.get("/reconciliation")
-def reconciliation(entity: str = Query(...), period: str = Query("2026-08")):
+def reconciliation(entity: str = Query(...), period: str = Query("")):
+    period = period or _this_month()
     con = _con()
     try:
         e = con.execute("SELECT id, short_name FROM entities "
@@ -284,7 +316,8 @@ def reconciliation(entity: str = Query(...), period: str = Query("2026-08")):
 # READ: checks (CHECK rows) + reports listing
 # ---------------------------------------------------------------------------
 @router.get("/checks")
-def checks(entity: str = Query(...), period: str = Query("2026-11")):
+def checks(entity: str = Query(...), period: str = Query("")):
+    period = period or _this_month()
     con = _con()
     try:
         rows = con.execute("""
@@ -299,20 +332,6 @@ def checks(entity: str = Query(...), period: str = Query("2026-11")):
                 "checks": [dict(r) for r in rows]}
     finally:
         con.close()
-
-
-@router.get("/reports")
-def reports(entity: str = Query(...), year: int = Query(2026), month: int = Query(11)):
-    """Reports metadata + the checks CHECK rows. PDF/xlsx generation is opt-in via
-    report.py (never called here implicitly)."""
-    return {
-        "entity": entity, "year": year, "month": month,
-        "available": ["bs", "pl", "gl", "tb", "t12"],
-        "default_format": "xlsx",
-        "pdf_opt_in": True,
-        "generator": "report.py (native reportlab/xlsx from headless_books.db)",
-        "note": "QBO BS ignores report_date; as-of from GL movement",
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +355,7 @@ class PreviewBody(BaseModel):
 
 
 class PostBody(BaseModel):
+    """Gate fields for every post. Sent as a JSON body so the token stays out of URLs and logs."""
     preview_id: str
     confirm_phrase: str
     approver: str
@@ -399,6 +419,14 @@ def _doc_line_arg(l: dict) -> str:
         desc = f"{desc} ({qty} x {_money(rate)})".strip()
         rate, qty = int(round(rate * qty)), 1
     return f'{rate}|{int(qty)}|{l["account_id"]}|{desc}'
+
+
+def _in_deliverables(path: str) -> str:
+    """Resolve a path and require it to be inside the deliverables folder."""
+    root, full = Path(DELIVERABLES).resolve(), Path(path).resolve()
+    if root not in full.parents:
+        raise HTTPException(403, "path outside deliverables/")
+    return str(full)
 
 
 def _next_doc_num(con, eid: int) -> str:
@@ -502,17 +530,7 @@ def post_je(body: PostBody):
         if not token or body.approver_token != token:
             raise HTTPException(403, "ESCALATE TO JIMMY: approver token required "
                                      f"(reasons: {esc}); not auto-filled")
-    # Named backup BEFORE the write
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_post"
-    os.makedirs(bdir, exist_ok=True)
-    bpath = f"{bdir}/headless_books.db.backup"
-    shutil.copy2(DB_PATH, bpath)
-    with open(f"{bdir}/MANIFEST", "w") as f:
-        f.write(f"Backup created: {datetime.now().isoformat()}\n"
-                f"Purpose: pre-plugin-post backup (JE {meta['doc_num']} via post.py --execute)\n"
-                f"  source: {DB_PATH}\n"
-                f"  sha256: {hashlib.sha256(open(bpath,'rb').read()).hexdigest()}\n")
+    bdir = _backup("post")  # BEFORE the write
     # Build the post.py argv — the ONLY write path (subprocess, --execute)
     argv = [sys.executable, f"{LEDGER}/post.py", "entry",
             "--entity", str(meta["entity_id"]), "--date", meta["tx_date"],
@@ -538,13 +556,6 @@ def post_je(body: PostBody):
 class ReversePreviewBody(BaseModel):
     je_id: int
     reason: str
-
-
-class ReverseBody(BaseModel):
-    preview_id: str
-    confirm_phrase: str
-    approver: str
-    approver_token: str = ""
 
 
 def _load_reversible(con, je_id: int) -> tuple[dict, list[dict]]:
@@ -596,7 +607,7 @@ def reverse_preview(body: ReversePreviewBody):
 
 
 @router.post("/reverse")
-def reverse_je(body: ReverseBody):
+def reverse_je(body: PostBody):
     """Reversal only, never delete. Same gate as /post: preview, confirm phrase,
     escalation re-check and backup, then post.py reverse --execute (which knows
     the original maker and enforces maker-checker)."""
@@ -614,10 +625,7 @@ def reverse_je(body: ReverseBody):
     finally:
         con.close()
     _require_escalation_token(esc, body.approver_token)
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_reverse"
-    os.makedirs(bdir, exist_ok=True)
-    shutil.copy2(DB_PATH, f"{bdir}/headless_books.db.backup")
+    bdir = _backup("reverse")
     argv = [sys.executable, f"{LEDGER}/post.py", "reverse", str(meta["je_id"]),
             "--by", body.approver, "--reason", meta["reason"], "--execute"]
     r = _run_ledger(argv, timeout=120)
@@ -638,6 +646,7 @@ def bank_rec_close(entity: str = Query(...), period: str = Query(...)):
             raise HTTPException(404, f"unknown entity {entity!r}")
     finally:
         con.close()
+    _backup("close")
     argv = [sys.executable, f"{LEDGER}/bank.py", "close", "--entity", str(e["id"]),
             "--period", period]
     r = _run_ledger(argv, timeout=120)
@@ -682,8 +691,9 @@ def entities():
 # READ: Dashboard summary
 # ---------------------------------------------------------------------------
 @router.get("/dashboard")
-def dashboard(entity: str = Query("crcapital"), as_of: str = Query("2026-12-31")):
+def dashboard(entity: str = Query("crcapital"), as_of: str = Query("")):
     """One-screen overview: cash on hand, period P&L, recent activity, reconciliation status."""
+    as_of = as_of or _today()
     con = _con()
     try:
         e = con.execute(
@@ -920,8 +930,9 @@ def statements_import_preview(body: ImportBody):
 
 
 @router.post("/statements/import-post")
-def statements_import_post(preview_id: str, confirm_phrase: str,
-                          approver: str, approver_token: str = ""):
+def statements_import_post(body: PostBody):
+    preview_id, confirm_phrase = body.preview_id, body.confirm_phrase
+    approver, approver_token = body.approver, body.approver_token
     meta = _PREVIEWS.get(preview_id)
     if not meta or meta.get("kind") != "statement_import":
         raise HTTPException(403, "unknown preview_id")
@@ -942,12 +953,7 @@ def statements_import_post(preview_id: str, confirm_phrase: str,
     tmpcsv = f"{tmpdir}/{meta['preview_id'][:16]}.csv"
     with open(tmpcsv, "w") as f:
         f.write(p["csv_text"])
-    # Named backup BEFORE the write
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_import"
-    os.makedirs(bdir, exist_ok=True)
-    bpath = f"{bdir}/headless_books_test.db.backup"
-    shutil.copy2(DB_PATH, bpath)
+    bdir = _backup("import")
     argv = [sys.executable, f"{LEDGER}/bank.py", "import",
             "--file", tmpcsv,
             "--bank-account-id", str(p["bank_account_id"]),
@@ -988,19 +994,6 @@ class CategorizeBody(BaseModel):
     by: str = "console"
     source: str = "console"
     lines: list[CatLine]
-
-
-def _build_batch_je(stmt_rows, lines_by_id):
-    """Returns (bank_debit_total, bank_credit_total, lines_for_je)."""
-    bank_d = 0
-    bank_c = 0
-    out_lines = []
-    for sid, group in lines_by_id.items():
-        # All statement lines for the same source line are 1 row here, so
-        # for v1 each line maps 1:1 to a JE line; aggregation happens across
-        # all lines below.
-        pass
-    return out_lines
 
 
 @router.post("/statements/categorize-preview")
@@ -1132,9 +1125,10 @@ def categorize_preview(body: CategorizeBody):
 
 
 @router.post("/statements/categorize-post")
-def categorize_post(preview_id: str, confirm_phrase: str, approver: str,
-                   approver_token: str = ""):
+def categorize_post(body: PostBody):
     """Post the categorized batch via post.py entry --execute."""
+    preview_id, confirm_phrase = body.preview_id, body.confirm_phrase
+    approver, approver_token = body.approver, body.approver_token
     meta = _PREVIEWS.get(preview_id)
     if not meta or meta.get("kind") != "categorize":
         raise HTTPException(403, "unknown preview_id")
@@ -1155,11 +1149,7 @@ def categorize_post(preview_id: str, confirm_phrase: str, approver: str,
         if not token or approver_token != token:
             raise HTTPException(403, "ESCALATE TO JIMMY: approver token required "
                                      f"(reasons: {esc}); not auto-filled")
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_cat_post"
-    os.makedirs(bdir, exist_ok=True)
-    bpath = f"{bdir}/headless_books_test.db.backup"
-    shutil.copy2(DB_PATH, bpath)
+    bdir = _backup("cat_post")
     argv = [sys.executable, f"{LEDGER}/post.py", "entry",
             "--entity", str(meta["entity_id"]), "--date", meta["tx_date"],
             "--doc", meta["doc_num"], "--source", meta["source"], "--by", maker]
@@ -1254,8 +1244,9 @@ def sales_invoices(entity: str = Query(...), limit: int = Query(50)):
 
 
 @router.get("/sales/aging")
-def sales_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
+def sales_aging(entity: str = Query(...), as_of: str = Query("")):
     """Subprocess ar.py aging (CLI is the source of truth)."""
+    as_of = as_of or _today()
     e = None
     con = _con()
     try:
@@ -1356,8 +1347,9 @@ def sales_invoice_preview(body: InvoiceBody):
 
 
 @router.post("/sales/invoice-post")
-def sales_invoice_post(preview_id: str, confirm_phrase: str, approver: str,
-                       approver_token: str = ""):
+def sales_invoice_post(body: PostBody):
+    preview_id, confirm_phrase = body.preview_id, body.confirm_phrase
+    approver, approver_token = body.approver, body.approver_token
     meta = _PREVIEWS.get(preview_id)
     if not meta or meta.get("kind") != "invoice":
         raise HTTPException(403, "unknown preview_id")
@@ -1371,10 +1363,7 @@ def sales_invoice_post(preview_id: str, confirm_phrase: str, approver: str,
     finally:
         con.close()
     _require_escalation_token(esc, approver_token)
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_invoice"
-    os.makedirs(bdir, exist_ok=True)
-    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    bdir = _backup("invoice")
     argv = [sys.executable, f"{LEDGER}/ar.py", "invoice", "create",
             "--entity", str(meta["entity_id"]),
             "--customer", str(meta["customer_id"]),
@@ -1450,8 +1439,9 @@ def sales_payment_preview(body: PaymentBody):
 
 
 @router.post("/sales/payment-post")
-def sales_payment_post(preview_id: str, confirm_phrase: str, approver: str,
-                       approver_token: str = ""):
+def sales_payment_post(body: PostBody):
+    preview_id, confirm_phrase = body.preview_id, body.confirm_phrase
+    approver, approver_token = body.approver, body.approver_token
     meta = _PREVIEWS.get(preview_id)
     if not meta or meta.get("kind") != "payment":
         raise HTTPException(403, "unknown preview_id")
@@ -1463,10 +1453,7 @@ def sales_payment_post(preview_id: str, confirm_phrase: str, approver: str,
         token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
         if not token or approver_token != token:
             raise HTTPException(403, "ESCALATE: payment ≥ $10k; approver token required")
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_payment"
-    os.makedirs(bdir, exist_ok=True)
-    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    bdir = _backup("payment")
     # ar.py --bank-account expects the GL accounts.id, not bank_accounts.id
     con = _con()
     try:
@@ -1542,8 +1529,9 @@ def purchases_bills(entity: str = Query(...), limit: int = Query(50)):
 
 
 @router.get("/purchases/aging")
-def purchases_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
+def purchases_aging(entity: str = Query(...), as_of: str = Query("")):
     """AP aging via ar.py (same CLI; AP aging uses bill aging)."""
+    as_of = as_of or _today()
     e = None
     con = _con()
     try:
@@ -1554,7 +1542,8 @@ def purchases_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
     if not e:
         raise HTTPException(404, f"unknown entity {entity!r}")
     # AP aging isn't directly in ar.py CLI; build from SQL
-    rows = con2_ro().execute("""
+    con = _con()
+    rows = con.execute("""
         SELECT v.name AS vendor_name,
                SUM(CASE WHEN julianday(?) - julianday(b.due_date) <= 0 THEN b.balance_cents ELSE 0 END) AS current_cents,
                SUM(CASE WHEN julianday(?) - julianday(b.due_date) BETWEEN 1 AND 30 THEN b.balance_cents ELSE 0 END) AS d1_30_cents,
@@ -1566,6 +1555,7 @@ def purchases_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
          WHERE b.entity_id=? AND b.balance_cents > 0 AND b.status='open'
          GROUP BY v.id ORDER BY total_cents DESC
     """, (as_of, as_of, as_of, as_of, as_of, e["id"])).fetchall()
+    con.close()
     return {"entity": entity, "as_of": as_of, "count": len(rows),
             "vendors": [{
                 "vendor_name": r["vendor_name"],
@@ -1577,12 +1567,6 @@ def purchases_aging(entity: str = Query(...), as_of: str = Query("2026-12-31")):
                 "total_cents": r["total_cents"] or 0,
                 "total": _money(r["total_cents"] or 0),
             } for r in rows]}
-
-
-def con2_ro():
-    c = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
-    c.row_factory = sqlite3.Row
-    return c
 
 
 # ---------------------------------------------------------------------------
@@ -1661,8 +1645,9 @@ def purchases_bill_preview(body: BillBody):
 
 
 @router.post("/purchases/bill-post")
-def purchases_bill_post(preview_id: str, confirm_phrase: str, approver: str,
-                        approver_token: str = ""):
+def purchases_bill_post(body: PostBody):
+    preview_id, confirm_phrase = body.preview_id, body.confirm_phrase
+    approver, approver_token = body.approver, body.approver_token
     meta = _PREVIEWS.get(preview_id)
     if not meta or meta.get("kind") != "bill":
         raise HTTPException(403, "unknown preview_id")
@@ -1676,10 +1661,7 @@ def purchases_bill_post(preview_id: str, confirm_phrase: str, approver: str,
     finally:
         con.close()
     _require_escalation_token(esc, approver_token)
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_bill"
-    os.makedirs(bdir, exist_ok=True)
-    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    bdir = _backup("bill")
     argv = [sys.executable, f"{LEDGER}/ar.py", "bill", "create",
             "--entity", str(meta["entity_id"]),
             "--vendor", str(meta["vendor_id"]),
@@ -1752,8 +1734,9 @@ def purchases_billpayment_preview(body: BillPaymentBody):
 
 
 @router.post("/purchases/billpayment-post")
-def purchases_billpayment_post(preview_id: str, confirm_phrase: str, approver: str,
-                               approver_token: str = ""):
+def purchases_billpayment_post(body: PostBody):
+    preview_id, confirm_phrase = body.preview_id, body.confirm_phrase
+    approver, approver_token = body.approver, body.approver_token
     meta = _PREVIEWS.get(preview_id)
     if not meta or meta.get("kind") != "billpayment":
         raise HTTPException(403, "unknown preview_id")
@@ -1765,10 +1748,7 @@ def purchases_billpayment_post(preview_id: str, confirm_phrase: str, approver: s
         token = os.environ.get("PHASE6_APPROVER_TOKEN", "")
         if not token or approver_token != token:
             raise HTTPException(403, "ESCALATE: bill payment ≥ $10k; approver token required")
-    stamp = datetime.now().strftime("%Y-%m-%d")
-    bdir = f"{BACKUP_ROOT}/headless_books_{stamp}_pre_plugin_billpayment"
-    os.makedirs(bdir, exist_ok=True)
-    shutil.copy2(DB_PATH, f"{bdir}/headless_books_test.db.backup")
+    bdir = _backup("billpayment")
     con = _con()
     try:
         gl_acct = con.execute("SELECT account_id FROM bank_accounts WHERE id=?",
@@ -1798,8 +1778,9 @@ _REPORTS = ["bs", "pl", "gl", "tb", "t12", "cash", "ar-aging", "ap-aging", "chec
 
 
 @router.get("/reports")
-def reports_list(entity: str = Query(...), year: int = Query(2026), month: int = Query(11)):
-    """List available reports + run a chosen one. report.py is the source of truth."""
+def reports_list(entity: str = Query(...), year: int = Query(0), month: int = Query(0)):
+    """List available reports. report.py is the source of truth."""
+    year, month = year or datetime.now().year, month or datetime.now().month
     return {
         "entity": entity, "year": year, "month": month,
         "available": _REPORTS,
@@ -1821,7 +1802,7 @@ def reports_run(report: str = Query(...), entity: str = Query(...),
         raise HTTPException(422, f"format must be xlsx|pdf|both, got {format!r}")
     con = _con()
     try:
-        e = con.execute("SELECT id FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?",
+        e = con.execute("SELECT id, short_name FROM entities WHERE short_name=? OR CAST(id AS TEXT)=?",
                         (entity, entity)).fetchone()
     finally:
         con.close()
@@ -1829,7 +1810,8 @@ def reports_run(report: str = Query(...), entity: str = Query(...),
         raise HTTPException(404, f"unknown entity {entity!r}")
     # Default out: a DIRECTORY (report.py treats --out as a folder)
     if not out_name:
-        out_name = f"/opt/data/deliverables/{entity}/reports/{report}_{year}-{month:02d}"
+        out_name = f"{DELIVERABLES}/{e['short_name']}/reports/{report}_{year}-{month:02d}"
+    out_name = _in_deliverables(out_name)
     os.makedirs(out_name, exist_ok=True)
     argv = [sys.executable, f"{LEDGER}/report.py", report,
             "--entity", entity, "--year", str(year), "--month", str(month),
@@ -1855,9 +1837,7 @@ def reports_run(report: str = Query(...), entity: str = Query(...),
 def reports_download(path: str = Query(...)):
     """Stream a previously-generated report file."""
     from fastapi.responses import FileResponse
-    if not os.path.exists(path):
-        raise HTTPException(404, f"file not found: {path}")
-    # Safety: only allow files under /opt/data/deliverables/
-    if not os.path.abspath(path).startswith("/opt/data/deliverables/"):
-        raise HTTPException(403, "path outside deliverables/")
+    path = _in_deliverables(path)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "file not found")
     return FileResponse(path, filename=os.path.basename(path))

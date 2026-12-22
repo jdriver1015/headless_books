@@ -106,7 +106,7 @@ function ReconScreen() {
     jsx('div', { className: 'hb-note' }, 'what checked: ' + data.what_checked),
     Table(['ba id', 'name', 'opening', 'closing', 'book mvmt', 'computed', 'stored', 'assertion', 'status'],
       data.bank_accounts.map(o => [o.bank_account_id, o.name, o.opening_cents, o.closing_cents,
-        o.book_movement_cents, o.computed_residual_cents, o.stored_residual_cents,
+        o.book_movement_cents, o.statement_residual_cents, o.stored_residual_cents,
         o.residual_assertion, o.status || (o.has_rec ? '' : Pill('NO REC', 'bad'))]), [2, 3, 4, 5, 6]),
     jsxs('div', { className: 'hb-gate', children: [
       jsx('b', {}, 'Close gate: ' + data.close_gate),

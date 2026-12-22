@@ -22,12 +22,12 @@ CREATE TABLE accounts(id INTEGER PRIMARY KEY, entity_id, qbo_id, name, type, sub
 CREATE TABLE journal_entries(id INTEGER PRIMARY KEY, entity_id, doc_num, tx_date, entry_type, payee, memo, status, reversal_of_id);
 CREATE TABLE je_lines(id INTEGER PRIMARY KEY, je_id, account_id, debit_cents, credit_cents, memo);
 CREATE TABLE bank_accounts(id INTEGER PRIMARY KEY, entity_id, account_id, mask, institution);
-CREATE TABLE statements(id INTEGER PRIMARY KEY, bank_account_id);
+CREATE TABLE statements(id INTEGER PRIMARY KEY, bank_account_id, period_start, period_end, opening_cents, closing_cents);
 CREATE TABLE bank_recs(id INTEGER PRIMARY KEY, entity_id, bank_account_id, statement_id, period, status, residual_cents);
 CREATE TABLE customers(id INTEGER PRIMARY KEY, entity_id, qbo_id, name, bill_email, active);
 CREATE TABLE vendors(id INTEGER PRIMARY KEY, entity_id, qbo_id, name, bill_email, active);
 CREATE TABLE invoices(id INTEGER PRIMARY KEY, customer_id, balance_cents);
-CREATE TABLE bills(id INTEGER PRIMARY KEY, vendor_id, balance_cents);
+CREATE TABLE bills(id INTEGER PRIMARY KEY, entity_id, vendor_id, due_date, status, balance_cents);
 INSERT INTO entities VALUES(1,'crcapital','Test Co');
 INSERT INTO accounts VALUES
  (1,1,'q1','Checking','Bank','Checking','debit',0,1,NULL),
@@ -70,8 +70,8 @@ class Env:
         return r.json()
 
     def post(self, path, pv, approver="jimmy", token="", phrase=None):
-        """Dashboard-style post: gate fields in the query string."""
-        return self.client.post(path, params=self.gate(pv, approver, token, phrase))
+        """Dashboard-style post."""
+        return self.client.post(path, json=self.gate(pv, approver, token, phrase))
 
     @staticmethod
     def gate(pv, approver="jimmy", token="", phrase=None):
@@ -93,6 +93,7 @@ def build_env(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod.DB_PATH, mod.LEDGER, mod.BACKUP_ROOT = str(db), str(ledger), str(backups)
+    mod.DELIVERABLES = str(tmp_path / "deliverables")
     app = FastAPI()
     app.include_router(mod.router, prefix="/api/plugins/headless_books")
     client = TestClient(app, base_url="http://testserver/api/plugins/headless_books/")
@@ -196,3 +197,53 @@ def test_import_enforces_maker_checker(env):
     for bad in ("console", " "):
         assert env.post("statements/import-post", pv, approver=bad, phrase=phrase).status_code == 403
     assert env.calls() == []
+
+
+def test_every_write_gets_its_own_backup(env):
+    for amount in (1000, 2000):
+        pv = env.preview("preview", je(amount))
+        assert env.client.post("post", json=env.gate(pv)).status_code == 200
+    assert len(list(env.backups.rglob("*.backup"))) == 2
+
+
+def test_backup_includes_rows_still_in_the_wal(env):
+    writer = sqlite3.connect(env.db)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("INSERT INTO entities VALUES(2,'wal','In WAL only')")
+    writer.commit()
+    pv = env.preview("preview", je())
+    assert env.client.post("post", json=env.gate(pv)).status_code == 200
+    copy = sqlite3.connect(next(env.backups.rglob("*.backup")))
+    assert copy.execute("SELECT count(*) FROM entities").fetchone()[0] == 2
+    copy.close()
+    writer.close()
+
+
+def test_gate_fields_are_not_accepted_in_the_url(env):
+    pv = env.preview(PATHS["bill"] + "-preview", doc("bill"))
+    assert env.client.post(PATHS["bill"] + "-post", params=env.gate(pv)).status_code == 422
+    assert env.calls() == []
+
+
+@pytest.mark.parametrize("out_name", ["..", "elsewhere"])
+def test_reports_cannot_write_outside_deliverables(env, tmp_path, out_name):
+    r = env.client.post("reports/run", params={"report": "bs", "entity": "crcapital", "year": 2026,
+                                              "month": 1, "out_name": str(tmp_path / out_name)})
+    assert r.status_code == 403
+    assert env.calls() == []
+
+
+def test_downloads_stay_inside_deliverables(env, tmp_path):
+    good = tmp_path / "deliverables" / "r.txt"
+    good.parent.mkdir()
+    good.write_text("ok")
+    assert env.client.get("reports/download", params={"path": str(good)}).text == "ok"
+    for bad in (env.db, str(good.parent / ".." / "books.db")):
+        assert env.client.get("reports/download", params={"path": bad}).status_code == 403
+
+
+@pytest.mark.parametrize("path", ["accounts?entity=crcapital", "register?bank_account_id=1",
+                                  "reconciliation?entity=crcapital", "dashboard",
+                                  "purchases/aging?entity=crcapital"])
+def test_read_screens_work_without_a_date(env, path):
+    assert env.client.get(path).status_code == 200
