@@ -2,10 +2,31 @@
 
 A double-entry ledger with approval controls, standard financial reports, a web app and an MCP server.
 
-The repository also still contains the earlier Hermes plugin (`dashboard/`, `desktop/`), which sits on a
-separate ledger and is unchanged by the standalone app.
+It runs on its own, and it is also a Hermes plugin.
 
-## Run it
+## Use it in Hermes
+
+Install the plugin and restart Hermes so it loads the plugin's two libraries (openpyxl and reportlab, used
+for Excel and PDF files):
+
+    hermes plugins install jdriver1015/headless_books
+    hermes books init yourname --company acme --company-name "Acme LLC"
+    hermes books agent hermes
+
+The last command creates the agent user the tools sign in as (it must be called `hermes`; the key it prints
+is for MCP and Hermes does not need it). Then:
+
+- **Ask Hermes.** It gets `books_...` tools to read reports, draft and submit entries, invoices, bills and
+  payments, and reconcile. There is no tool to approve, post, close or manage users.
+- **Approve in the app.** The **Headless Books** tab starts the web app (port 8765, or `HEADLESS_BOOKS_PORT`)
+  and opens it in your browser, where a person signs in.
+
+Inside Hermes the app has no `/mcp` endpoint unless Hermes ships MCP 2.4 or later; the tools do not need it.
+
+Hermes can run commands on this computer, so the approval controls assume it is not asked to work around
+them: keep approver passwords out of its chats and memory.
+
+## Run it on its own
 
 Requires Python 3.11 or later.
 

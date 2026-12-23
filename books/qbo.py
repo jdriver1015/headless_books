@@ -11,8 +11,6 @@ import json
 import re
 import zipfile
 
-from openpyxl import load_workbook
-
 from . import core
 from .core import BooksError, audit, cents, money, require, require_human
 
@@ -50,6 +48,10 @@ def _grid(upload) -> list[list]:
             unpacked = 0
         if unpacked > 200_000_000:
             raise BooksError(f"{upload.get('name')} is too large once unpacked")
+        try:
+            from openpyxl import load_workbook
+        except ImportError:
+            raise BooksError("Excel files need the openpyxl library; export the file as CSV instead")
         try:
             sheet = load_workbook(io.BytesIO(raw), read_only=True).worksheets[0]
             rows = []

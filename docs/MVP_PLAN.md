@@ -1,7 +1,7 @@
 # Headless Books: MVP design and plan
 
 > **Update 2026-12-22:** the product is now a standalone web app with its own ledger and an MCP server
-> (`books/`, see the README). The plan below describes the earlier Hermes plugin and is kept for reference.
+> (`books/`, see the README), and on 2026-12-23 it replaced the Hermes plugin this plan describes. Kept for reference.
 
 Written 2026-12-21.
 

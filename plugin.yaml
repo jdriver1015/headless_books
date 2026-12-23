@@ -1,13 +1,17 @@
 manifest_version: 2
 name: headless_books
 label: "Headless Books"
-version: 0.3.0
-description: "QuickBooks Basic / Quicken-style front end on the headless_books.db ledger: chart of accounts, bank register, reconciliation (zero-residual close gate), and reports, plus a preview-to-Post journal-entry gate. Read-only v1; every write goes through post.py --execute after a full preview."
-author: "Westcreek Accounting (Coder)"
+version: 1.0.0
+description: "Double-entry accounting. The agent reads, drafts and submits; people approve and post in the web app."
+author: "jdriver1015"
 license: MIT
 requires_hermes: ">=0.22"
 tags:
   - accounting
   - ledger
   - dashboard
+# Only the Excel and PDF downloads and Excel imports need these; everything else uses what Hermes ships with.
+python_dependencies:
+  - "openpyxl>=3.1"
+  - "reportlab>=4"
 config_schema: {}

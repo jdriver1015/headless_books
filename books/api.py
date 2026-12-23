@@ -9,7 +9,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import core, db, export, extras, modules, qbo, reports
 from .core import BooksError
-from .mcp_server import build_mcp
+
+try:
+    from .mcp_server import build_mcp
+except ImportError:  # an older MCP library, as inside Hermes: everything but /mcp still works
+    build_mcp = None
 
 WEB = Path(__file__).parent / "web"
 COOKIE = "hb_session"
@@ -22,12 +26,12 @@ def hosts() -> list[str]:
 
 def create_app():
     db.init()
-    mcp = build_mcp()
-    mcp_app = mcp_http_app(mcp)
+    mcp = build_mcp and build_mcp()
+    mcp_app = mcp and mcp_http_app(mcp)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
-        async with mcp.session_manager.run():
+        async with mcp.session_manager.run() if mcp else contextlib.nullcontext():
             yield
 
     app = FastAPI(title="Headless Books", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)

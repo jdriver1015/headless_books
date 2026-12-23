@@ -4,14 +4,10 @@ import io
 import re
 from xml.sax.saxutils import escape
 
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import landscape, letter
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from .core import money
+from .core import BooksError, money
+
+# openpyxl and reportlab are imported where used, so the rest of the app runs without them.
 
 
 def _clean(text) -> str:
@@ -35,7 +31,16 @@ def to_csv(report) -> bytes:
     return out.getvalue().encode("utf-8-sig")
 
 
+def _missing(library):
+    return BooksError(f"this download needs the {library} library, which is not installed", 501)
+
+
 def to_xlsx(report) -> bytes:
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    except ImportError:
+        raise _missing("openpyxl")
     wb = Workbook()
     ws = wb.active
     ws.title = report["title"].replace("/", "-")[:31]
@@ -77,6 +82,13 @@ def to_xlsx(report) -> bytes:
 
 
 def to_pdf(report) -> bytes:
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import landscape, letter
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    except ImportError:
+        raise _missing("reportlab")
     styles = getSampleStyleSheet()
     cols = report["columns"]
     size = landscape(letter) if len(cols) > 4 else letter
