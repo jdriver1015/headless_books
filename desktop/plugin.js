@@ -16,11 +16,17 @@ let ctx = null
 function Page() {
   const [status, setStatus] = useState(null)
   const [message, setMessage] = useState('')
+  const [absent, setAbsent] = useState(false)
 
   const load = (path, opts) =>
     ctx.rest(path, opts)
-      .then(s => { setStatus(s); setMessage('') })
-      .catch(e => setMessage(String((e && e.message) || e)))
+      .then(s => { setStatus(s); setMessage(''); setAbsent(false) })
+      .catch(e => {
+        const text = String((e && e.message) || e)
+        // A 404 means the connected agent has no Headless Books server: usually a cloud or remote one.
+        if (/\b404\b/.test(text)) setAbsent(true)
+        else setMessage(text)
+      })
 
   useEffect(() => { load('/status') }, [])
   // The app takes a moment to come up after Start.
@@ -30,7 +36,9 @@ function Page() {
     return () => clearTimeout(timer)
   }, [status])
 
-  const line = !status ? 'Checking…'
+  const line = absent
+    ? 'The agent this window is connected to does not have Headless Books. It runs on the computer where you installed it: in Connections, switch to the local agent, then check again. If you already have, restart Hermes.'
+    : !status ? 'Checking…'
     : !status.set_up ? 'No ledger yet. In a terminal run: hermes books init <username>'
     : status.running ? 'Running at ' + status.url
     : status.started_here ? 'Starting…' : 'Not running.'
@@ -40,7 +48,9 @@ function Page() {
     jsx('p', { children: 'Ask Hermes to read the books or draft entries. You approve and post them in the app.' }),
     jsx('p', { style: { color: 'var(--ui-text-secondary)' }, children: line }),
     message ? jsx('p', { role: 'alert', children: message }) : null,
-    jsxs('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' }, children: [
+    jsxs('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' }, children: absent ? [
+      jsx(Button, { onClick: () => load('/status'), children: 'Check again' })
+    ] : [
       status && status.running
         ? jsx(Button, { onClick: () => ctx.os.openExternal(status.url), children: 'Open in browser' })
         : jsx(Button, { onClick: () => load('/start', { method: 'POST' }), disabled: !status || !status.set_up, children: 'Start' }),
