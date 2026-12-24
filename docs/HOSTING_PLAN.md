@@ -3,7 +3,8 @@
 Goal: run Headless Books on its own server so a person can sign in and approve from any device,
 and a cloud Hermes agent can read, draft and submit without being able to approve.
 
-Status: proposal. Nothing here is built or bought.
+Status: proposal, not built or bought. The plugin can now also serve the app from a cloud Hermes agent
+(see the README). This plan is for when the approvals must hold even against the agent.
 
 ## Shape
 
@@ -30,7 +31,7 @@ database directly and skip every approval.
 |---|---|
 | Fly.io + Cloudflare Access (above) | Recommended. Little to run, small cost, app barely changes. |
 | A virtual machine in the company's own cloud account | Choose this if company policy says financial data stays in the company tenant. Same design; you also patch the server. |
-| Plugin on the cloud agent | Rejected. Nobody can reach the approval screen, and the agent can touch the database. |
+| Plugin on the cloud agent | Works for drafting and review. The agent can touch the database, so approvals are not a hard control. |
 | Private network only (VPN, Tailscale) | Safest, but only works if the cloud agent can join that network. Not checked. |
 
 ## Cost

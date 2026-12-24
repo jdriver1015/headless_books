@@ -10,21 +10,32 @@ Install the plugin and restart Hermes so it loads the plugin's two libraries (op
 for Excel and PDF files):
 
     hermes plugins install jdriver1015/headless_books
+Then open the **Headless Books** tab, start the app and create your books and login on the first screen.
+That also creates the agent user the tools sign in as, called `hermes`. In a terminal you can instead run:
+
     hermes books init yourname --company acme --company-name "Acme LLC"
     hermes books agent hermes
 
-The last command creates the agent user the tools sign in as (it must be called `hermes`; the key it prints
-is for MCP and Hermes does not need it). Then:
-
 - **Ask Hermes.** It gets `books_...` tools to read reports, draft and submit entries, invoices, bills and
   payments, and reconcile. There is no tool to approve, post, close or manage users.
-- **Approve in the app.** The **Headless Books** tab starts the web app (port 8765, or `HEADLESS_BOOKS_PORT`)
-  and opens it in your browser, where a person signs in.
+- **Approve in the app.** On your computer the tab starts the app (port 8765, or `HEADLESS_BOOKS_PORT`) and
+  opens it in your browser, where a person signs in.
 
-Inside Hermes the app has no `/mcp` endpoint unless Hermes ships MCP 2.4 or later; the tools do not need it.
+### On a cloud or remote agent
 
-Hermes can run commands on this computer, so the approval controls assume it is not asked to work around
-them: keep approver passwords out of its chats and memory.
+Where the Hermes dashboard requires sign-in, the plugin serves the app itself at
+`https://<your agent>/api/plugins/headless_books/app/`. Sign in to the agent's web page first. The first
+visit creates your login; type the password there, never in a chat.
+
+The books are kept in Hermes' data folder (`headless_books/books.db`), or wherever `BOOKS_DB` says. Books
+made earlier in `~/.headless_books` on your own computer stay there. Check that the folder survives a
+restart of your host before relying on it, and copy backups off the machine (`hermes books backup <path>`).
+
+Inside Hermes the app has no `/mcp` endpoint; the tools do not need it.
+
+Hermes can run commands on the machine that holds the books, so the approval controls guard against
+mistakes, not against an agent asked to work around them. Keep approver passwords out of its chats and
+memory. If the approvals must hold up to an auditor, run the app on a machine the agent cannot reach.
 
 ## Run it on its own
 

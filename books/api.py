@@ -24,7 +24,9 @@ def hosts() -> list[str]:
     return ["127.0.0.1", "localhost", *extra]
 
 
-def create_app():
+def create_app(setup_agent: str | None = None):
+    """setup_agent turns on the first-run screen, which creates the first person and this agent user."""
+    setup_agent = setup_agent or os.environ.get("BOOKS_SETUP_AGENT")
     db.init()
     mcp = build_mcp and build_mcp()
     mcp_app = mcp and mcp_http_app(mcp)
@@ -63,6 +65,31 @@ def create_app():
 
     def done(value=None):
         return {"ok": True, "id": value} if not isinstance(value, dict) else value
+
+    # ---- first run -----------------------------------------------------------
+    def has_users(con) -> bool:
+        return bool(con.execute("SELECT 1 FROM users LIMIT 1").fetchone())
+
+    @app.get("/api/setup")
+    def setup_state():
+        with db.session() as con:
+            return {"needed": bool(setup_agent) and not has_users(con)}
+
+    @app.post("/api/setup")
+    def first_run(body: dict = Body(...)):
+        if not setup_agent:
+            raise BooksError("not found", 404)
+        username, password, code, name = (str(body.get(k) or "") for k in ("username", "password", "company", "company_name"))
+        with db.session(True) as con:  # the write lock makes "no users yet" safe against a second request
+            if has_users(con):
+                raise BooksError("these books are already set up", 409)
+            if username.strip().lower() == setup_agent:
+                raise BooksError(f"'{setup_agent}' is the agent's name; choose another username")
+            uid = core.create_user(con, None, username, username.strip(), "admin", password=password)
+            actor = {"id": uid, "username": username.strip().lower(), "kind": "human", "role": "admin"}
+            core.create_entity(con, actor, code, name)
+            core.create_user(con, None, setup_agent, setup_agent.title(), "preparer", kind="agent")
+        return {"ok": True}
 
     # ---- session -------------------------------------------------------------
     @app.post("/api/login")
@@ -440,7 +467,7 @@ def create_app():
         """/mcp goes to the MCP server (bearer key required); everything else to the web app."""
         if scope["type"] == "http" and scope["method"] == "POST":
             sent = dict(scope["headers"]).get(b"content-length", b"")
-            limit = 10_000 if scope["path"] == "/api/login" else 60_000_000
+            limit = 10_000 if scope["path"] in ("/api/login", "/api/setup") else 60_000_000
             if not sent.isdigit() or int(sent) > limit:
                 await JSONResponse({"detail": "the request is too large or has no length"},
                                    status_code=413)(scope, receive, send)

@@ -1,10 +1,13 @@
 """Hermes dashboard backend, mounted at /api/plugins/headless_books/ behind Hermes' own sign-in.
 
-It only starts, stops and reports on the web app. The books are reached through the web app's sign-in,
-so nothing here can read or change them.
+On your own computer it starts and stops the web app. On a dashboard that requires sign-in (a hosted or
+remote agent) it also serves that app under app/, because nothing else there can reach it. Either way the
+books are only reached through the web app's own sign-in.
 """
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import os
 import sqlite3
 import subprocess
@@ -12,11 +15,26 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Request
+from fastapi.responses import RedirectResponse, Response
 
 ROOT = Path(__file__).resolve().parents[1]
+APP = "/api/plugins/headless_books/app/"
+AGENT = "hermes"  # the agent user the first-run screen creates; the Hermes tools sign in as it
 router = APIRouter()
 _server: subprocess.Popen | None = None
+_hosted_app = None
+
+
+def _books(module: str):
+    """The app package, under its own name so it cannot collide with another `books` module in Hermes."""
+    if "headless_books_app" not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            "headless_books_app", ROOT / "books" / "__init__.py", submodule_search_locations=[str(ROOT / "books")])
+        package = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = package
+        spec.loader.exec_module(package)
+    return importlib.import_module("headless_books_app." + module)
 
 
 def _port() -> int:
@@ -24,7 +42,7 @@ def _port() -> int:
 
 
 def _database() -> Path:
-    return Path(os.environ.get("BOOKS_DB") or Path.home() / ".headless_books" / "books.db")
+    return _books("home").use_hermes_database()
 
 
 def _has_users() -> bool:
@@ -48,34 +66,104 @@ def _answering() -> bool:
         return False
 
 
+def _signed_in_dashboard(request: Request) -> bool:
+    """True where this dashboard is reached over a network and Hermes requires a sign-in for it."""
+    return bool(getattr(request.app.state, "auth_required", False))
+
+
+def _prefix(request: Request) -> str:
+    try:
+        from hermes_cli.dashboard_auth.prefix import prefix_from_request
+
+        return prefix_from_request(request) or ""
+    except ImportError:
+        return ""
+
+
+def _https(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").startswith("https")
+
+
 @router.get("/status")
-def status():
-    return {"running": _answering(), "started_here": bool(_server and _server.poll() is None),
+def status(request: Request):
+    if _signed_in_dashboard(request):
+        path = _prefix(request) + APP
+        host = request.headers.get("host", "")
+        scheme = "https" if _https(request) or not host.startswith(("127.0.0.1", "localhost")) else "http"
+        return {"hosted": True, "running": True, "started_here": False, "set_up": _has_users(),
+                "path": path, "url": f"{scheme}://{host}{path}", "database": str(_database())}
+    return {"hosted": False, "running": _answering(), "started_here": bool(_server and _server.poll() is None),
             "set_up": _has_users(), "url": f"http://127.0.0.1:{_port()}/", "database": str(_database())}
 
 
 @router.post("/start")
-def start():
+def start(request: Request):
     global _server
-    if not _has_users():
-        raise HTTPException(409, "No ledger yet. In a terminal run: hermes books init <username>")
-    if not _answering() and not (_server and _server.poll() is None):
+    if not _signed_in_dashboard(request) and not _answering() and not (_server and _server.poll() is None):
         # The child gets this process's import path, so it sees the libraries Hermes installed for plugins.
-        env = dict(os.environ, BOOKS_DB=str(_database()),
+        env = dict(os.environ, BOOKS_DB=str(_database()), BOOKS_SETUP_AGENT=AGENT,
                    PYTHONPATH=os.pathsep.join([str(ROOT), *(p for p in sys.path if p)]))
         _server = subprocess.Popen(
             [sys.executable, "-m", "books", "serve", "--port", str(_port())], cwd=ROOT, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return status()
+    return status(request)
 
 
 @router.post("/stop")
-def stop():
+def stop(request: Request):
     """Stops only the app this Hermes process started."""
     global _server
     if _server and _server.poll() is None:
         _server.terminate()
         _server.wait(timeout=10)
     _server = None
-    return status()
+    return status(request)
+
+
+class _Forward(Response):
+    """Hands one request to the books app in this process, as if it were running by itself."""
+
+    def __init__(self, books_app, path: str, cookie_path: str, secure: bool):
+        super().__init__()
+        self.books_app, self.path, self.cookie_path, self.secure = books_app, path, cookie_path, secure
+
+    async def __call__(self, scope, receive, send):
+        keep = []
+        for name, value in scope["headers"]:
+            if name == b"cookie":  # the books see their own session cookie, never Hermes'
+                value = b"; ".join(c.strip() for c in value.split(b";") if c.strip().startswith(b"hb_session="))
+            if name not in (b"host", b"authorization", b"x-hermes-session-token") and value:
+                keep.append((name, value))
+        inner = {k: v for k, v in scope.items() if k not in ("app", "router", "route", "endpoint", "path_params")}
+        inner.update(path=self.path, raw_path=self.path.encode(), root_path="", headers=[(b"host", b"localhost"), *keep])
+
+        async def rewrite(message):
+            if message["type"] == "http.response.start":
+                headers = []
+                for name, value in message["headers"]:
+                    if name.lower() == b"set-cookie":
+                        value = value.replace(b"Path=/", b"Path=" + self.cookie_path.encode())
+                        if self.secure and b"Secure" not in value:
+                            value += b"; Secure"
+                    headers.append((name, value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.books_app(inner, receive, rewrite)
+
+
+@router.get("/app")
+def app_without_slash(request: Request):
+    return RedirectResponse(_prefix(request) + APP)  # the page's own links are relative to this
+
+
+@router.api_route("/app/{path:path}", methods=["GET", "POST"])
+async def hosted_app(path: str, request: Request):
+    global _hosted_app
+    if not _signed_in_dashboard(request) or path.rstrip("/") == "mcp":
+        return Response("not found", status_code=404)
+    if _hosted_app is None:
+        _database()
+        _hosted_app = _books("api").create_app(setup_agent=AGENT)
+    return _Forward(_hosted_app, "/" + path, _prefix(request) + APP, _https(request))

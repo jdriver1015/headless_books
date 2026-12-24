@@ -25,7 +25,7 @@
     }, [status]);
 
     var line = !status ? 'Checking…'
-      : !status.set_up ? 'No ledger yet. In a terminal run: hermes books init <username>'
+      : !status.set_up && status.running ? 'Open the app to create your login.'
       : status.running ? 'Running.' : status.started_here ? 'Starting…' : 'Not running.';
     return h('div', { style: { padding: 24, maxWidth: 620, display: 'grid', gap: 12 } },
       h('h1', null, 'Headless Books'),
@@ -34,8 +34,8 @@
       message ? h('p', { role: 'alert' }, message) : null,
       h('div', { style: { display: 'flex', gap: 8 } },
         status && status.running
-          ? h('a', { href: status.url, target: '_blank', rel: 'noreferrer' }, 'Open the app')
-          : h('button', { disabled: !status || !status.set_up, onClick: function () { load('/start', { method: 'POST' }); } }, 'Start'),
+          ? h('a', { href: status.hosted ? status.path : status.url, target: '_blank', rel: 'noreferrer' }, 'Open the app')
+          : h('button', { disabled: !status, onClick: function () { load('/start', { method: 'POST' }); } }, 'Start'),
         status && status.started_here ? h('button', { onClick: function () { load('/stop', { method: 'POST' }); } }, 'Stop') : null));
   }
 

@@ -98,6 +98,68 @@ def test_backend_only_reports_and_needs_a_ledger_to_start(tmp_path, monkeypatch)
     client = TestClient(app)
     status = client.get("/status").json()
     assert not status["set_up"] and not status["running"]
-    assert client.post("/start").status_code == 409
+    assert client.get("/app/").status_code == 404  # only a dashboard that requires sign-in serves the app
     assert client.post("/stop").status_code == 200
     assert not (tmp_path / "books.db").exists()
+
+
+PREFIX = "/api/plugins/headless_books"
+
+
+def test_a_signed_in_dashboard_serves_the_app_and_first_run_setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOKS_DB", str(tmp_path / "books.db"))
+    api = _load("headless_books_dashboard", ROOT / "dashboard" / "plugin_api.py")
+    app = FastAPI()
+    app.state.auth_required = True
+    app.include_router(api.router, prefix=PREFIX)
+    client = TestClient(app, base_url="https://agent.example")
+    base, send = PREFIX + "/app/", {"X-Books": "1"}
+
+    status = client.get(PREFIX + "/status").json()
+    assert status["hosted"] and not status["set_up"] and status["url"] == "https://agent.example" + base
+    assert client.get(PREFIX + "/app", follow_redirects=False).headers["location"] == base
+    assert 'src="static/app.js"' in client.get(base).text
+    assert client.get(base + "static/app.js").status_code == 200
+    assert client.get(base + "api/setup").json() == {"needed": True}
+    who = {"username": "alex", "password": "test-only-password", "company": "main", "company_name": "Test Co"}
+    assert client.post(base + "api/setup", json=who).status_code == 403  # no X-Books header
+    assert client.post(base + "api/setup", json={**who, "username": "hermes"}, headers=send).status_code == 400
+    assert client.post(base + "api/setup", json={**who, "password": "short"}, headers=send).status_code == 400
+    assert client.post(base + "api/setup", json=who, headers=send).status_code == 200
+    assert client.post(base + "api/setup", json={**who, "username": "eve"}, headers=send).status_code == 409
+    assert client.get(base + "api/setup").json() == {"needed": False}
+
+    login = client.post(base + "api/login", json=who, headers=send)
+    cookie = login.headers["set-cookie"]
+    assert f"Path={base}" in cookie and "Secure" in cookie and "HttpOnly" in cookie
+    assert client.get(base + "api/me").json()["user"]["username"] == "alex"
+    assert client.post(base + "mcp", headers=send).status_code == 404
+    with db.session() as con:
+        assert con.execute("SELECT kind,role FROM users WHERE username='hermes'").fetchone()[:] == ("agent", "preparer")
+
+
+def test_setup_stays_off_unless_asked_for(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOKS_DB", str(tmp_path / "books.db"))
+    monkeypatch.setenv("BOOKS_HOSTS", "testserver")
+    monkeypatch.delenv("BOOKS_SETUP_AGENT", raising=False)
+    from books.api import create_app
+
+    client = TestClient(create_app())
+    assert client.get("/api/setup").json() == {"needed": False}
+    assert client.post("/api/setup", json={}, headers={"X-Books": "1"}).status_code == 404
+
+
+def test_hosted_agents_keep_the_books_in_hermes_data(tmp_path, monkeypatch):
+    from books import home
+
+    old = tmp_path / "home" / ".headless_books"
+    old.mkdir(parents=True)
+    (old / "books.db").write_bytes(b"")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("BOOKS_DB", raising=False)
+    monkeypatch.delenv("HERMES_HOSTING", raising=False)
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)  # not running inside Hermes
+    assert home.hermes_database() == old / "books.db"
+    monkeypatch.setenv("HERMES_HOSTING", "nous_cloud")
+    assert home.hermes_database() == tmp_path / "data" / "headless_books" / "books.db"

@@ -7,14 +7,16 @@ from __future__ import annotations
 
 TOOLSET = "headless_books"
 AGENT = "hermes"
-NOT_SET_UP = (f"Headless Books has no agent user called '{AGENT}' yet. A person sets it up in a terminal: "
-              f"`hermes books init <username>` for a new ledger, then `hermes books agent {AGENT}`.")
+NOT_SET_UP = (f"Headless Books has no agent user called '{AGENT}' yet. A person sets it up: open the Headless Books "
+              f"tab, start the app and create your login there. In a terminal instead: `hermes books init <username>`, "
+              f"then `hermes books agent {AGENT}`.")
 
 
 def register(ctx):
     """Hermes calls this when the plugin is enabled."""
-    from .books import tools
+    from .books import home, tools
 
+    home.use_hermes_database()
     for fn in tools.TOOLS:
         name = "books_" + fn.__name__
         ctx.register_tool(name=name, toolset=TOOLSET, schema=_schema(name, fn, tools.INSTRUCTIONS),

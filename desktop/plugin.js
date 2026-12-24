@@ -39,8 +39,8 @@ function Page() {
   const line = absent
     ? 'The agent this window is connected to does not have Headless Books. It runs on the computer where you installed it: in Connections, switch to the local agent, then check again. If you already have, restart Hermes.'
     : !status ? 'Checking…'
-    : !status.set_up ? 'No ledger yet. In a terminal run: hermes books init <username>'
-    : status.running ? 'Running at ' + status.url
+    : status.hosted ? 'Open your books at ' + status.url + '. Sign in to this agent’s web page in that browser first.' + (status.set_up ? '' : ' The first visit creates your login.')
+    : status.running ? 'Running at ' + status.url + (status.set_up ? '' : '. Open it to create your login.')
     : status.started_here ? 'Starting…' : 'Not running.'
 
   return jsxs('div', { style: { padding: '24px', maxWidth: '620px', display: 'grid', gap: '12px' }, children: [
@@ -53,7 +53,7 @@ function Page() {
     ] : [
       status && status.running
         ? jsx(Button, { onClick: () => ctx.os.openExternal(status.url), children: 'Open in browser' })
-        : jsx(Button, { onClick: () => load('/start', { method: 'POST' }), disabled: !status || !status.set_up, children: 'Start' }),
+        : jsx(Button, { onClick: () => load('/start', { method: 'POST' }), disabled: !status, children: 'Start' }),
       status && status.started_here
         ? jsx(Button, { variant: 'ghost', onClick: () => load('/stop', { method: 'POST' }), children: 'Stop' })
         : null

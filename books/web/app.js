@@ -27,9 +27,9 @@ function toast(message, bad) {
   setTimeout(() => t.remove(), bad ? 7000 : 3500);
 }
 async function api(path, body) {
-  const res = await fetch('/api' + path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Books': '1' }, body: JSON.stringify(body) });
+  const res = await fetch('api' + path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Books': '1' }, body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== '/login') { me = null; showLogin(); }
+  if (res.status === 401 && path !== '/login') { me = null; signedOut(); }
   if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed (' + res.status + ')');
   return data;
 }
@@ -85,7 +85,7 @@ function filesCard(e) {
     await act(async () => co(`/entries/${e.id}/files/add`, await encodeFile(input.files[0])), 'File attached');
   } });
   return card(h('h2', null, 'Supporting files'),
-    table([{ label: 'File', render: (a) => h('a', { href: `/api/e/${company}/files/${a.id}` }, a.name) }, { label: 'Added by', render: (a) => a.uploaded_by_name + (e.posted_at && a.uploaded_at > e.posted_at ? ' (after posting)' : '') }, { label: 'Size', render: (a) => Math.ceil(a.size / 1024) + ' KB' },
+    table([{ label: 'File', render: (a) => h('a', { href: `api/e/${company}/files/${a.id}` }, a.name) }, { label: 'Added by', render: (a) => a.uploaded_by_name + (e.posted_at && a.uploaded_at > e.posted_at ? ' (after posting)' : '') }, { label: 'Size', render: (a) => Math.ceil(a.size / 1024) + ' KB' },
       { label: '', render: (a) => e.status === 'draft' && a.uploaded_by === me.user.id ? btn('Remove', () => act(() => co(`/files/${a.id}/remove`, {}), 'Removed'), 'small plain') : '' }], e.attachments, { empty: 'No files attached.' }),
     can('preparer') && e.status !== 'void' && h('div', { class: 'row noprint' }, input));
 }
@@ -99,6 +99,28 @@ function showLogin() {
   } }, h('div', { class: 'brand' }, h('span', { class: 'mark' }, 'HB'), 'Headless Books'), user.node, pass.node, h('button', { type: 'submit', class: 'btn' }, 'Sign in'));
   app.replaceChildren(form_);
   user.input.focus();
+}
+function showSetup() {
+  const company_ = field('Company name', { required: true }), code = field('Short company code', { required: true, pattern: '[a-z0-9_\\-]{2,30}', placeholder: 'acme' });
+  const user = field('Your username', { required: true, autocomplete: 'username' });
+  const pass = field('Password (10+ characters)', { type: 'password', required: true, minLength: 10, autocomplete: 'new-password' });
+  const again = field('Password again', { type: 'password', required: true, autocomplete: 'new-password' });
+  const form_ = h('form', { class: 'card login', onsubmit: async (e) => {
+    e.preventDefault();
+    if (pass.input.value !== again.input.value) return toast('The passwords differ.', true);
+    try {
+      await api('/setup', { username: user.input.value, password: pass.input.value, company: code.input.value, company_name: company_.input.value });
+      await api('/login', { username: user.input.value, password: pass.input.value });
+      await start();
+    } catch (err) { toast(err.message, true); }
+  } }, h('div', { class: 'brand' }, h('span', { class: 'mark' }, 'HB'), 'Headless Books'), h('div', { class: 'muted' }, 'Create your books and your administrator login. Type the password here yourself, not in a chat with the agent.'),
+    company_.node, code.node, user.node, pass.node, again.node, h('button', { type: 'submit', class: 'btn' }, 'Create'));
+  app.replaceChildren(form_);
+  company_.input.focus();
+}
+async function signedOut() {
+  const setup = await api('/setup').catch(() => ({}));
+  if (setup.needed) showSetup(); else showLogin();
 }
 async function start() {
   me = await api('/me');
@@ -304,7 +326,7 @@ const PAGES = {
           table(r.columns.map((c) => ({ key: c.key, label: c.label, money: c.type === 'money' })), r.rows, { empty: 'No activity for this selection.', click: (row) => row.entry ? () => go('#/entry/' + row.entry) : row.account && name !== 'general_ledger' ? () => { sessionStorage.setItem('gl', row.account); go('#/reports/general_ledger'); } : null })));
       } catch (e) { out.replaceChildren(h('div', { class: 'note bad' }, e.message)); }
     };
-    const download = (fmt) => { location.href = `/api/e/${company}/reports/${name}?format=${fmt}&${query()}`; };
+    const download = (fmt) => { location.href = `api/e/${company}/reports/${name}?format=${fmt}&${query()}`; };
     await run();
     return [head(spec.title, null, btn('Excel', () => download('xlsx'), 'plain'), btn('CSV', () => download('csv'), 'plain'), btn('PDF', () => download('pdf'), 'plain'), btn('Print', () => print(), 'plain')),
       spec.params.length ? h('div', { class: 'card row noprint' }, spec.params.map((p) => fields[p].node), btn('Run', run)) : null, out];
@@ -393,7 +415,7 @@ function approvePanel(e) {
   const confirm = field('Confirmation', { autocomplete: 'off' }), password = field('Your password', { type: 'password', autocomplete: 'current-password' });
   drawer('Approve entry ' + e.doc_num, [e.warnings.map((w) => h('div', { class: 'note warn' }, w)),
     table([{ label: 'Account', render: (l) => l.name }, { label: 'Debit', money: true, render: (l) => l.debit_cents ? money(l.debit_cents) : '' }, { label: 'Credit', money: true, render: (l) => l.credit_cents ? money(l.credit_cents) : '' }], e.lines),
-    e.attachments.length ? h('div', null, 'Supporting files: ', e.attachments.map((a) => h('a', { class: 'file', href: `/api/e/${company}/files/${a.id}` }, a.name))) : h('div', { class: 'note warn' }, 'No supporting file is attached.'),
+    e.attachments.length ? h('div', null, 'Supporting files: ', e.attachments.map((a) => h('a', { class: 'file', href: `api/e/${company}/files/${a.id}` }, a.name))) : h('div', { class: 'note warn' }, 'No supporting file is attached.'),
     e.reverse_on ? h('div', { class: 'note' }, 'A reversal dated ' + e.reverse_on + ' will be queued for approval.') : null,
     h('div', { class: 'muted' }, 'Type this to confirm:'), h('div', { class: 'phrase' }, e.rules.confirm_phrase), confirm.node, e.rules.password_required ? password.node : null],
   'Approve', async () => {
@@ -458,4 +480,4 @@ async function subledger(partyKind, docKind, payKind, title, noun) {
 }
 
 window.addEventListener('hashchange', () => { document.querySelector('.scrim')?.remove(); render(); });
-start().catch(() => showLogin());
+start().catch(() => signedOut());
