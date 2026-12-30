@@ -1,5 +1,6 @@
 """Hermes dashboard backend, mounted at /api/plugins/headless_books/ behind Hermes' own sign-in.
 
+With BOOKS_URL set, the app runs on its own server and this only links to it.
 On your own computer it starts and stops the web app. On a dashboard that requires sign-in (a hosted or
 remote agent) it also serves that app under app/, because nothing else there can reach it. Either way the
 books are only reached through the web app's own sign-in.
@@ -86,6 +87,10 @@ def _https(request: Request) -> bool:
 
 @router.get("/status")
 def status(request: Request):
+    server = _books("remote").url()
+    if server:
+        return {"remote": True, "hosted": False, "running": True, "started_here": False, "set_up": True,
+                "path": server, "url": server}
     if _signed_in_dashboard(request):
         path = _prefix(request) + APP
         host = request.headers.get("host", "")
@@ -99,7 +104,7 @@ def status(request: Request):
 @router.post("/start")
 def start(request: Request):
     global _server
-    if not _signed_in_dashboard(request) and not _answering() and not (_server and _server.poll() is None):
+    if not _books("remote").url() and not _signed_in_dashboard(request) and not _answering() and not (_server and _server.poll() is None):
         # The child gets this process's import path, so it sees the libraries Hermes installed for plugins.
         env = dict(os.environ, BOOKS_DB=str(_database()), BOOKS_SETUP_AGENT=AGENT,
                    PYTHONPATH=os.pathsep.join([str(ROOT), *(p for p in sys.path if p)]))
@@ -161,7 +166,7 @@ def app_without_slash(request: Request):
 @router.api_route("/app/{path:path}", methods=["GET", "POST"])
 async def hosted_app(path: str, request: Request):
     global _hosted_app
-    if not _signed_in_dashboard(request) or path.rstrip("/") == "mcp":
+    if _books("remote").url() or not _signed_in_dashboard(request) or path.rstrip("/") == "mcp":
         return Response("not found", status_code=404)
     if _hosted_app is None:
         _database()

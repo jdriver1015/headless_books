@@ -25,6 +25,7 @@
     }, [status]);
 
     var line = !status ? 'Checking…'
+      : status.remote ? 'Your books are on their own server at ' + status.url + '.'
       : !status.set_up && status.running ? 'Open the app to create your login.'
       : status.running ? 'Running.' : status.started_here ? 'Starting…' : 'Not running.';
     return h('div', { style: { padding: 24, maxWidth: 620, display: 'grid', gap: 12 } },

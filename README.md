@@ -37,6 +37,12 @@ Hermes can run commands on the machine that holds the books, so the approval con
 mistakes, not against an agent asked to work around them. Keep approver passwords out of its chats and
 memory. If the approvals must hold up to an auditor, run the app on a machine the agent cannot reach.
 
+### With the books on their own server
+
+Set `BOOKS_URL` and `BOOKS_AGENT_KEY` for the agent and the plugin keeps nothing on its machine: its tools
+call that server, and its tab opens the site. The agent cannot reach the database, so approvals hold even
+against it. [deploy/README.md](deploy/README.md) has the steps.
+
 ## Run it on its own
 
 Requires Python 3.11 or later.

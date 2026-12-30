@@ -1,0 +1,18 @@
+# One machine with a disk and no public address: the Cloudflare tunnel is the way in.
+# Change `app`, `primary_region` and BOOKS_HOSTS before the first deploy.
+app = "your-books-app"
+primary_region = "dfw"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  BOOKS_HOSTS = "books.example.com"
+
+[[mounts]]
+  source = "books_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"

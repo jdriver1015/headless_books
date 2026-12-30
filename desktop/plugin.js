@@ -39,6 +39,7 @@ function Page() {
   const line = absent
     ? 'The agent this window is connected to does not have Headless Books. It runs on the computer where you installed it: in Connections, switch to the local agent, then check again. If you already have, restart Hermes.'
     : !status ? 'Checking…'
+    : status.remote ? 'Your books are on their own server at ' + status.url + '.'
     : status.hosted ? 'Open your books at ' + status.url + '. Sign in to this agent’s web page in that browser first.' + (status.set_up ? '' : ' The first visit creates your login.')
     : status.running ? 'Running at ' + status.url + (status.set_up ? '' : '. Open it to create your login.')
     : status.started_here ? 'Starting…' : 'Not running.'

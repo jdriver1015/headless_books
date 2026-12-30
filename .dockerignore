@@ -1,0 +1,7 @@
+*
+!books
+!deploy
+**/__pycache__
+**/*.db
+**/*.db-wal
+**/*.db-shm

@@ -163,3 +163,75 @@ def test_hosted_agents_keep_the_books_in_hermes_data(tmp_path, monkeypatch):
     assert home.hermes_database() == old / "books.db"
     monkeypatch.setenv("HERMES_HOSTING", "nous_cloud")
     assert home.hermes_database() == tmp_path / "data" / "headless_books" / "books.db"
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    """A real books server on this computer, and the plugin's settings pointing at it."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    from books.api import create_app
+
+    monkeypatch.setenv("BOOKS_DB", str(tmp_path / "books.db"))
+    set_up()
+    with db.session(True) as con:
+        agent = con.execute("SELECT id FROM users WHERE username='hermes'").fetchone()[0]
+        key = core.issue_token(con, agent, "api", "test")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    web = uvicorn.Server(uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=web.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if web.started:
+            break
+        time.sleep(0.05)
+    monkeypatch.setenv("BOOKS_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("BOOKS_AGENT_KEY", key)
+    yield port
+    web.should_exit = True
+    thread.join(timeout=10)
+
+
+def test_a_remote_server_answers_the_same_as_local_books(server, plugin, monkeypatch):
+    calls = [("books_whoami", {}), ("books_list_accounts", {"company": "main"}),
+             ("books_list_entries", {"company": "main"}),
+             ("books_get_report", {"company": "main", "report": "trial_balance"})]
+    remote = [run(plugin, tool, **args) for tool, args in calls]
+    accounts = remote[1]
+    a, b = accounts[0]["number"], accounts[-1]["number"]
+    out = run(plugin, "books_create_journal_entry", company="main", date=core.today(), memo="remote", submit=True,
+              lines=[{"account": a, "debit": "10.00"}, {"account": b, "credit": "10.00"}])
+    assert out["status"] == "pending", out
+    assert "error" in run(plugin, "books_get_entry", company="main", entry_id=999)
+    remote[2] = run(plugin, "books_list_entries", company="main")
+    monkeypatch.delenv("BOOKS_URL")
+    assert [run(plugin, tool, **args) for tool, args in calls] == remote
+
+
+def test_a_remote_server_is_never_replaced_by_local_books(server, plugin, monkeypatch):
+    monkeypatch.setenv("BOOKS_AGENT_KEY", "wrong")
+    assert "refused the agent key" in run(plugin, "books_whoami")["error"]
+    monkeypatch.delenv("BOOKS_AGENT_KEY")
+    assert "BOOKS_AGENT_KEY" in run(plugin, "books_whoami")["error"]
+    monkeypatch.setenv("BOOKS_URL", "http://books.example.com")
+    assert "https://" in run(plugin, "books_whoami")["error"]
+
+
+def test_the_tab_only_links_to_a_remote_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOKS_DB", str(tmp_path / "books.db"))
+    monkeypatch.setenv("BOOKS_URL", "https://books.example.com/")
+    api = _load("headless_books_dashboard", ROOT / "dashboard" / "plugin_api.py")
+    app = FastAPI()
+    app.state.auth_required = True
+    app.include_router(api.router)
+    client = TestClient(app)
+    status = client.get("/status").json()
+    assert status["remote"] and status["url"] == "https://books.example.com"
+    assert client.post("/start").status_code == 200 and client.get("/app/").status_code == 404
+    assert not (tmp_path / "books.db").exists()

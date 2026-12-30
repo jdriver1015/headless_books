@@ -1,0 +1,3 @@
+#!/bin/sh
+# `books init`, `books backup` and so on, as the app's own user so it keeps owning its files.
+exec setpriv --reuid=books --regid=books --init-groups python -m books "$@"

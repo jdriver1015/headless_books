@@ -2,6 +2,7 @@
 
 Agent half: the tools in books/tools.py (read, draft, submit; never approve) and `hermes books ...` for setup.
 Screen half: desktop/plugin.js and dashboard/, which start the web app where people sign in and approve.
+With BOOKS_URL set, the app and its database are on another server and this is only the way in (books/remote.py).
 """
 from __future__ import annotations
 
@@ -14,9 +15,10 @@ NOT_SET_UP = (f"Headless Books has no agent user called '{AGENT}' yet. A person 
 
 def register(ctx):
     """Hermes calls this when the plugin is enabled."""
-    from .books import home, tools
+    from .books import home, remote, tools
 
-    home.use_hermes_database()
+    if not remote.url():
+        home.use_hermes_database()
     for fn in tools.TOOLS:
         name = "books_" + fn.__name__
         ctx.register_tool(name=name, toolset=TOOLSET, schema=_schema(name, fn, tools.INSTRUCTIONS),
@@ -60,16 +62,23 @@ def _handler(fn):
     def handle(args: dict, **_) -> str:
         import inspect
         import json
+        from typing import get_origin
 
-        from .books import db, tools
+        from .books import db, remote, tools
 
         try:
+            signature = inspect.signature(fn)
+            given = {k: v for k, v in (args or {}).items() if k in signature.parameters}
+            if remote.url():  # never fall back to books on this machine
+                out = remote.call(fn.__name__, given)
+                if get_origin(signature.return_annotation) is list:
+                    out = out["result"]  # MCP wraps a list in an object
+                return json.dumps(out)
             if not db.db_path().exists():
                 return json.dumps({"error": NOT_SET_UP})
             db.init()  # brings an older database up to date
-            known = inspect.signature(fn).parameters
             with tools.signed_in(_agent):
-                return json.dumps(fn(**{k: v for k, v in (args or {}).items() if k in known}), default=str)
+                return json.dumps(fn(**given), default=str)
         except Exception as exc:  # a Hermes tool reports failures, it does not raise them
             return json.dumps({"error": str(exc)})
 

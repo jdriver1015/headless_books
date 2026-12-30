@@ -3,7 +3,8 @@
 Goal: run Headless Books on its own server so a person can sign in and approve from any device,
 and a cloud Hermes agent can read, draft and submit without being able to approve.
 
-Status: proposal, not built or bought. The plugin can now also serve the app from a cloud Hermes agent
+Status: the server files are written (`deploy/`) and the plugin can connect to such a server. Nothing has been
+bought or deployed, and the image has not been built. The plugin can now also serve the app from a cloud Hermes agent
 (see the README). This plan is for when the approvals must hold even against the agent.
 
 ## Shape
@@ -19,7 +20,8 @@ Cloud Hermes ──► Cloudflare Access (service token) ──► /mcp ─┘  
 - **Sign-in:** Cloudflare Access sits in front of everything. People pass Access, then sign in to the
   app as they do today. This adds multi-factor sign-in without building it.
 - **Agent:** Hermes connects to `https://books.<your-domain>/mcp` as a remote MCP server. It sends two
-  things: an Access service token and the books agent key. No plugin is needed on the cloud agent.
+  things: an Access service token and the books agent key. The plugin can do this for it (`BOOKS_URL`,
+  `BOOKS_AGENT_KEY`), or Hermes can use the endpoint directly.
 - **One machine only.** The ledger is SQLite, so there is never a second copy of the app running.
 
 The server must not be the machine the agent runs on. An agent with a shell there could change the
@@ -44,7 +46,7 @@ Approximate, from web searches on 2026-12-24. Check the current price pages befo
 
 ## Work
 
-1. **Package the app.** A Dockerfile and Fly config. Settings: `BOOKS_DB` on the disk,
+1. **Package the app.** Written, not yet built: `deploy/`. Settings: `BOOKS_DB` on the disk,
    `BOOKS_HOSTS=books.<your-domain>`, `BOOKS_SECURE_COOKIE=1`.
 2. **Set up Access.** One policy for the app (named people only) and one for `/mcp` (service token only).
 3. **Backups.** A nightly `books backup` copied off the server to separate storage, encrypted, plus disk
