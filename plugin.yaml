@@ -10,8 +10,34 @@ tags:
   - accounting
   - ledger
   - dashboard
+# Tool names registered by register() in __init__.py ("books_" + fn.__name__ for each @tool in books/tools.py).
+provides_tools:
+  - books_whoami
+  - books_list_accounts
+  - books_get_report
+  - books_list_entries
+  - books_get_entry
+  - books_create_journal_entry
+  - books_submit_entry
+  - books_void_draft
+  - books_propose_reversal
+  - books_list_parties
+  - books_create_party
+  - books_list_documents
+  - books_create_document
+  - books_record_payment
+  - books_list_banking
+  - books_import_bank_statement
+  - books_get_statement
+  - books_categorize_statement_line
+  - books_match_statement_line
+  - books_list_recurring
+  - books_create_recurring
+  - books_run_due_recurring
+  - books_create_credit_memo
+  - books_apply_bank_rules
 # Only the Excel and PDF downloads and Excel imports need these; everything else uses what Hermes ships with.
 python_dependencies:
-  - "openpyxl>=3.1"
-  - "reportlab>=4"
+  - "openpyxl>=3.1,<4"
+  - "reportlab>=4,<6"
 config_schema: {}
