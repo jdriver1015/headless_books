@@ -31,6 +31,9 @@ The books are kept in Hermes' data folder (`headless_books/books.db`), or wherev
 made earlier in `~/.headless_books` on your own computer stay there. Check that the folder survives a
 restart of your host before relying on it, and copy backups off the machine (`hermes books backup <path>`).
 
+In Hermes Desktop the **Headless Books** tab shows the app itself. The first time, sign in to the agent in
+that view, then to the books. It keeps its own sign-in, apart from the rest of Hermes.
+
 Inside Hermes the app has no `/mcp` endpoint; the tools do not need it.
 
 Hermes can run commands on the machine that holds the books, so the approval controls guard against
