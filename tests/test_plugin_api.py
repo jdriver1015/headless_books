@@ -1,4 +1,5 @@
 """The Hermes plugin: agent tools and the backend that starts the web app."""
+import base64
 import importlib.util
 import json
 import sys
@@ -235,3 +236,67 @@ def test_the_tab_only_links_to_a_remote_server(tmp_path, monkeypatch):
     assert status["remote"] and status["url"] == "https://books.example.com"
     assert client.post("/start").status_code == 200 and client.get("/app/").status_code == 404
     assert not (tmp_path / "books.db").exists()
+
+
+def _tab(monkeypatch, db_path):
+    """The desktop tab's one door, the way Hermes mounts it."""
+    monkeypatch.setenv("BOOKS_DB", str(db_path))
+    api = _load("headless_books_dashboard", ROOT / "dashboard" / "plugin_api.py")
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+
+    def call(path, body=None, session=None):
+        return client.post("/call", json={"path": path, "body": body, "session": session}).json()
+    return client, call
+
+
+def test_the_desktop_tab_runs_the_books_with_their_own_sign_in(tmp_path, monkeypatch):
+    client, call = _tab(monkeypatch, tmp_path / "books.db")
+    assert client.get("/status").json()["native"]
+    assert call("/me")["status"] == 401
+    assert call("/setup")["data"] == {"needed": True}
+    who = {"username": "alex", "password": "test-only-password", "company": "main", "company_name": "Test Co"}
+    assert call("/setup", who)["status"] == 200 and call("/setup", {**who, "username": "eve"})["status"] == 409
+    assert call("/login", {**who, "password": "wrong"})["status"] == 401
+    session = call("/login", who)["session"]
+    me = call("/me", session=session)["data"]
+    assert me["user"]["username"] == "alex" and call("/me")["status"] == 401  # nothing remembers the session
+
+    accounts = call("/e/main/accounts", session=session)["data"]
+    entry = call("/e/main/entries", {"date": me["today"], "memo": "tab", "submit": True, "lines": [
+        {"account": accounts[0]["number"], "debit": "10"}, {"account": accounts[-1]["number"], "credit": "10"}]}, session)
+    own = call(f"/e/main/entries/{entry['data']['id']}/approve", {}, session)
+    assert own["status"] == 403 and own["data"]["detail"]  # the preparer still cannot approve
+
+    out = call("/e/main/reports/trial_balance?format=csv", session=session)["file"]
+    assert out["name"].endswith(".csv") and b"Account,Name" in base64.b64decode(out["data"])
+    for path in ("/../mcp", "//evil.example/", "/me#x", "/%2e%2e/mcp", "me", "/e/main/../../x", ""):
+        assert call(path, session=session)["status"] == 404
+    assert call("/me", session="x\r\nX-Evil: 1")["status"] == 401
+    assert call("/logout", {}, session)["status"] == 200 and call("/me", session=session)["status"] == 401
+
+
+def test_the_agent_key_does_not_open_the_desktop_tab(tmp_path, monkeypatch):
+    _, call = _tab(monkeypatch, tmp_path / "books.db")
+    set_up()
+    with db.session(True) as con:
+        agent = con.execute("SELECT id FROM users WHERE username='hermes'").fetchone()[0]
+        key = core.issue_token(con, agent, "api", "test")
+    assert call("/me", session=key)["status"] == 401
+
+
+def test_the_desktop_tab_reaches_a_remote_server(server, tmp_path, monkeypatch):
+    _, call = _tab(monkeypatch, tmp_path / "books.db")  # the server is in this process and reads the same setting
+    session = call("/login", {"username": "alex", "password": "test-only-password"})["session"]
+    assert call("/me", session=session)["data"]["user"]["username"] == "alex"
+    assert sys.modules["headless_books_dashboard"]._hosted_app is None  # no second copy of the books here
+    monkeypatch.setenv("BOOKS_URL", "http://127.0.0.1:1")
+    assert "did not answer" in call("/me", session=session)["data"]["detail"]
+    monkeypatch.setenv("BOOKS_URL", "http://books.example.com")
+    assert "https://" in call("/me", session=session)["data"]["detail"]
+
+
+def test_the_desktop_tab_file_is_up_to_date():
+    build = _load("desktop_build", ROOT / "desktop" / "build.py")
+    assert (ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8") == build.build(), "run python desktop/build.py"

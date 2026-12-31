@@ -10,7 +10,7 @@ Install the plugin and restart Hermes so it loads the plugin's two libraries (op
 for Excel and PDF files):
 
     hermes plugins install jdriver1015/headless_books
-Then open the **Headless Books** tab, start the app and create your books and login on the first screen.
+Then open the **Headless Books** tab and create your books and login on the first screen.
 That also creates the agent user the tools sign in as, called `hermes`. In a terminal you can instead run:
 
     hermes books init yourname --company acme --company-name "Acme LLC"
@@ -18,21 +18,22 @@ That also creates the agent user the tools sign in as, called `hermes`. In a ter
 
 - **Ask Hermes.** It gets `books_...` tools to read reports, draft and submit entries, invoices, bills and
   payments, and reconcile. There is no tool to approve, post, close or manage users.
-- **Approve in the app.** On your computer the tab starts the app (port 8765, or `HEADLESS_BOOKS_PORT`) and
-  opens it in your browser, where a person signs in.
+- **Work in Hermes Desktop.** The **Headless Books** tab has every screen, drawn in Hermes' own theme. It uses
+  the connection Hermes already has, so the only sign-in is the books' own, which is how the app knows that a
+  person approved. That sign-in lasts until you close Hermes, or 10 hours, and is not stored.
+- **Or in a browser.** In the Hermes web dashboard the tab starts the web app on your computer (port 8765, or
+  `HEADLESS_BOOKS_PORT`) and links to it.
 
 ### On a cloud or remote agent
 
-Where the Hermes dashboard requires sign-in, the plugin serves the app itself at
+The Hermes Desktop tab works the same way, once the agent and your computer both have the plugin. For a
+browser, where the Hermes dashboard requires sign-in, the plugin serves the web app at
 `https://<your agent>/api/plugins/headless_books/app/`. Sign in to the agent's web page first. The first
 visit creates your login; type the password there, never in a chat.
 
 The books are kept in Hermes' data folder (`headless_books/books.db`), or wherever `BOOKS_DB` says. Books
 made earlier in `~/.headless_books` on your own computer stay there. Check that the folder survives a
 restart of your host before relying on it, and copy backups off the machine (`hermes books backup <path>`).
-
-In Hermes Desktop the **Headless Books** tab shows the app itself. The first time, sign in to the agent in
-that view, then to the books. It keeps its own sign-in, apart from the rest of Hermes.
 
 Inside Hermes the app has no `/mcp` endpoint; the tools do not need it.
 
@@ -43,8 +44,9 @@ memory. If the approvals must hold up to an auditor, run the app on a machine th
 ### With the books on their own server
 
 Set `BOOKS_URL` and `BOOKS_AGENT_KEY` for the agent and the plugin keeps nothing on its machine: its tools
-call that server, and its tab opens the site. The agent cannot reach the database, so approvals hold even
-against it. [deploy/README.md](deploy/README.md) has the steps.
+and its Hermes Desktop tab call that server. The agent cannot reach the database, so approvals hold even
+against it, as long as approvers sign in on the server's own site: what they type in the Hermes tab, password
+included, passes through the agent's machine. [deploy/README.md](deploy/README.md) has the steps.
 
 ## Run it on its own
 
@@ -172,3 +174,6 @@ serve. Users `alex`, `priya`, `kim` and `sam`, password `test-only-password`.
 ## Tests
 
     python -m pytest -q
+
+The web page and the Hermes Desktop tab share their screens, `books/web/ui.js` and `books/web/style.css`. After
+changing those or `desktop/tab.js` or `tab.css`, run `python desktop/build.py` to remake `desktop/plugin.js`.

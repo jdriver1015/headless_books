@@ -43,7 +43,9 @@ Put these in the agent's `.env` (keys settings), not in a chat, and restart it:
     BOOKS_ACCESS_CLIENT_ID=...       # the Access service token, if /mcp is behind Access
     BOOKS_ACCESS_CLIENT_SECRET=...
 
-The plugin then keeps nothing on the agent's machine, and its tab just opens the site. The agent name can be
+The plugin then keeps nothing on the agent's machine. Its Hermes Desktop tab shows the same screens through the
+agent; if Access covers the whole site, its policy must let the service token reach `/api` as well as `/mcp`.
+Approvers should use the site itself, so their password never passes through the agent's machine. The agent name can be
 anything; the key decides who it is. Without the plugin, any MCP client can use `https://.../mcp` directly.
 
 ## Backups

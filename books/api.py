@@ -459,7 +459,7 @@ def create_app(setup_agent: str | None = None):
 
     @app.get("/static/{name}")
     def static(name: str):
-        if name not in ("app.js", "style.css"):
+        if name not in ("app.js", "ui.js", "style.css"):
             raise BooksError("not found", 404)
         return FileResponse(WEB / name)
 

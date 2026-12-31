@@ -25,20 +25,28 @@ def url() -> str:
     return os.environ.get("BOOKS_URL", "").strip().rstrip("/").removesuffix("/mcp")
 
 
-def call(tool: str, args: dict):
-    base, key = url(), os.environ.get("BOOKS_AGENT_KEY", "").strip()
+def server() -> tuple[str, dict]:
+    """The server's address, checked, and the headers that get a request as far as it."""
+    base = url()
     parts = urlsplit(base)
     if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in LOCAL):
         raise RuntimeError("BOOKS_URL must start with https://")
-    if not key:
-        raise RuntimeError("BOOKS_URL is set but BOOKS_AGENT_KEY is not. A person creates an agent and its key "
-                           "under Admin in the Headless Books web app.")
-    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json",
-               "Accept": "application/json, text/event-stream", "User-Agent": "headless-books-plugin"}
+    headers = {"User-Agent": "headless-books-plugin"}
     # A Cloudflare Access service token, for a server that sits behind Access.
     client, secret = os.environ.get("BOOKS_ACCESS_CLIENT_ID"), os.environ.get("BOOKS_ACCESS_CLIENT_SECRET")
     if client and secret:
         headers.update({"CF-Access-Client-Id": client, "CF-Access-Client-Secret": secret})
+    return base, headers
+
+
+def call(tool: str, args: dict):
+    base, headers = server()
+    key = os.environ.get("BOOKS_AGENT_KEY", "").strip()
+    if not key:
+        raise RuntimeError("BOOKS_URL is set but BOOKS_AGENT_KEY is not. A person creates an agent and its key "
+                           "under Admin in the Headless Books web app.")
+    headers |= {"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream"}
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
     request = urllib.request.Request(base + "/mcp", json.dumps(body).encode(), headers, method="POST")
     try:

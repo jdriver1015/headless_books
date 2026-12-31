@@ -1,0 +1,20 @@
+/* Added to books/web/style.css inside Hermes: its theme colors, and a layout that fills the tab, not the window. */
+:scope {
+  --ink: var(--ui-text-primary); --muted: var(--ui-text-secondary); --line: var(--ui-stroke-tertiary); --edge: var(--ui-stroke-secondary);
+  --bg: transparent; --card: var(--ui-bg-elevated); --accent: var(--ui-accent); --on: var(--dt-primary-foreground);
+  --soft: color-mix(in srgb, var(--ui-accent) 12%, transparent);
+  --good: var(--ui-green); --goodbg: color-mix(in srgb, var(--ui-green) 14%, var(--ui-bg-elevated));
+  --bad: var(--ui-red); --badbg: color-mix(in srgb, var(--ui-red) 14%, var(--ui-bg-elevated));
+  --warn: var(--ui-status-warning); --warnbg: color-mix(in srgb, var(--ui-status-warning) 14%, var(--ui-bg-elevated));
+  position: relative; height: 100%; overflow: auto; container-type: inline-size; font-family: inherit;
+}
+.btn { background: var(--dt-primary); border-color: var(--dt-primary); }
+.badge, .mark { background: var(--dt-primary); }
+.side { background: transparent; }
+.view { height: 100%; }
+.shell { min-height: 100%; }
+.toast, .scrim { position: absolute; }
+@container (min-width: 760.01px) {
+  .shell { height: 100%; flex-wrap: nowrap; }
+  .side, main { overflow: auto; }
+}

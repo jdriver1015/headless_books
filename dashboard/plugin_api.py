@@ -1,22 +1,26 @@
 """Hermes dashboard backend, mounted at /api/plugins/headless_books/ behind Hermes' own sign-in.
 
-With BOOKS_URL set, the app runs on its own server and this only links to it.
-On your own computer it starts and stops the web app. On a dashboard that requires sign-in (a hosted or
-remote agent) it also serves that app under app/, because nothing else there can reach it. Either way the
-books are only reached through the web app's own sign-in.
+The Hermes Desktop tab draws its own screens and sends every request through /call, whether the books are on
+this machine or, with BOOKS_URL set, on their own server. For a browser, it starts and stops the web app on
+your own computer, and on a dashboard that requires sign-in (a hosted or remote agent) it serves that app
+under app/, because nothing else there can reach it. Every way in needs the books' own sign-in.
 """
 from __future__ import annotations
 
+import base64
 import importlib
 import importlib.util
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import urllib.request
+from email.message import Message
 from pathlib import Path
 
-from fastapi import APIRouter, Request
+import httpx
+from fastapi import APIRouter, Body, Request
 from fastapi.responses import RedirectResponse, Response
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +91,10 @@ def _https(request: Request) -> bool:
 
 @router.get("/status")
 def status(request: Request):
+    return {"native": True, **_status(request)}  # native: this version answers /call
+
+
+def _status(request: Request) -> dict:
     server = _books("remote").url()
     if server:
         return {"remote": True, "hosted": False, "running": True, "started_here": False, "set_up": True,
@@ -124,6 +132,57 @@ def stop(request: Request):
         _server.wait(timeout=10)
     _server = None
     return status(request)
+
+
+def _in_process():
+    global _hosted_app
+    if _hosted_app is None:
+        _database()
+        _hosted_app = _books("api").create_app(setup_agent=AGENT)
+    return _hosted_app
+
+
+@router.post("/call")
+async def call(body: dict = Body(...)):
+    """One request from the desktop tab to the books' web API, which checks it like any other.
+
+    Hermes passes only JSON, so the session cookie travels as "session" and a file comes back in base64.
+    The tab holds the session; nothing here keeps it, so the agent cannot borrow a person's sign-in.
+    """
+    path, session = str(body.get("path") or ""), str(body.get("session") or "")
+    if not re.fullmatch(r"/[\w/-]*(\?[^#\s]*)?", path, re.ASCII) or "//" in path.split("?")[0]:
+        return {"status": 404, "data": {"detail": "not found"}}
+    headers = {"X-Books": "1"}
+    if re.fullmatch(r"[\w-]{1,200}", session, re.ASCII):
+        headers["Cookie"] = "hb_session=" + session
+    data = body.get("body")
+    try:
+        if _books("remote").url():
+            base, extra = _books("remote").server()
+            transport = None
+        else:
+            base, extra = "http://localhost", {}
+            transport = httpx.ASGITransport(app=_in_process(), raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url=base, headers={**extra, **headers}, timeout=110) as web:
+            answer = await (web.get("/api" + path) if data is None else web.post("/api" + path, json=data))
+    except RuntimeError as exc:
+        return {"status": 502, "data": {"detail": str(exc)}}
+    except httpx.HTTPError:
+        return {"status": 502, "data": {"detail": "The books server did not answer. If you were saving something, "
+                                                  "check whether it arrived before trying again."}}
+    out = {"status": answer.status_code, "data": {}}
+    disposition = Message()
+    disposition["Content-Disposition"] = answer.headers.get("content-disposition", "")
+    if disposition.get_filename():
+        out["file"] = {"name": disposition.get_filename(), "type": answer.headers.get("content-type", ""),
+                       "data": base64.b64encode(answer.content).decode()}
+    elif answer.headers.get("content-type", "").startswith("application/json"):
+        out["data"] = answer.json()
+    elif answer.is_success or answer.is_redirect:  # a sign-in page in front of the server, most likely
+        out = {"status": 502, "data": {"detail": "BOOKS_URL did not answer like a books server."}}
+    if answer.cookies.get("hb_session"):
+        out["session"] = answer.cookies["hb_session"]
+    return out
 
 
 class _Forward(Response):
@@ -165,10 +224,6 @@ def app_without_slash(request: Request):
 
 @router.api_route("/app/{path:path}", methods=["GET", "POST"])
 async def hosted_app(path: str, request: Request):
-    global _hosted_app
     if _books("remote").url() or not _signed_in_dashboard(request) or path.rstrip("/") == "mcp":
         return Response("not found", status_code=404)
-    if _hosted_app is None:
-        _database()
-        _hosted_app = _books("api").create_app(setup_agent=AGENT)
-    return _Forward(_hosted_app, "/" + path, _prefix(request) + APP, _https(request))
+    return _Forward(_in_process(), "/" + path, _prefix(request) + APP, _https(request))
