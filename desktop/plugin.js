@@ -546,7 +546,7 @@ function screen(agent, server) {
   let route = '#/dashboard'
   let automatic = false
   const post = (path, options) => ctx.rest(path, { method: 'POST', timeoutMs: 120000, ...options })
-    .catch(() => { throw new Error('Hermes could not reach your books. If you were saving something, check whether it arrived before trying again.') })
+    .catch(e => { throw new Error('Hermes could not reach your books. If you were saving something, check whether it arrived before trying again. (' + String((e && e.message) || e) + ')') })
   const send = async (path, body, password, retried) => {
     const answer = await post('/call', { body: { path, body, password, session } })
     if (answer.session) { session = answer.session; automatic = false }
