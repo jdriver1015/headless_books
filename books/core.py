@@ -71,6 +71,14 @@ def money(c: int) -> str:
 def require(user, role: str) -> None:
     if RANK[user["role"]] < RANK[role]:
         raise BooksError(f"this needs the {role} role; you are {user['role']}", 403)
+    if user.get("locked") and RANK[role] > RANK["preparer"]:
+        raise password_needed("enter your password to do this")
+
+
+def password_needed(message: str) -> BooksError:
+    exc = BooksError(message, 403)
+    exc.need_password = True  # the screens ask for it and send the request again
+    return exc
 
 
 def require_human(user, what: str) -> None:
@@ -183,12 +191,31 @@ def issue_token(con, user_id, kind, label="", hours=None) -> str:
 
 def principal(con, token: str | None, kind: str) -> dict:
     row = token and con.execute(
-        "SELECT u.id,u.username,u.name,u.kind,u.role,u.limit_cents,t.expires_at FROM tokens t"
+        "SELECT u.id,u.username,u.name,u.kind,u.role,u.limit_cents,t.expires_at,t.label FROM tokens t"
         " JOIN users u ON u.id=t.user_id WHERE t.hash=? AND t.kind=? AND u.active=1",
         (_token_hash(token), kind)).fetchone()
     if not row or (row["expires_at"] and row["expires_at"] < now()):
         raise BooksError("sign in required", 401)
-    return dict(row)
+    user = dict(row)
+    # Signed in automatically by the Hermes tab, so nothing yet shows a person is at the keyboard.
+    user["tab"] = kind == "session" and user.pop("label") == "tab"
+    return user
+
+
+def _session(con, user_id, label="") -> str:
+    return issue_token(con, user_id, "session", label, hours=float(os.environ.get("BOOKS_SESSION_HOURS", 10)))
+
+
+def tab_login(con) -> str | None:
+    """A session without a password for the only person on these books, or None if there is no such person.
+
+    It can read, draft and submit. Anything needing the approver or admin role still asks for the password.
+    """
+    people = con.execute("SELECT * FROM users WHERE kind='human' AND active=1").fetchall()
+    if len(people) != 1:
+        return None
+    audit(con, dict(people[0]), None, "login.tab", f"user:{people[0]['username']}")
+    return _session(con, people[0]["id"], "tab")
 
 
 def login(con, username: str, password: str) -> tuple[str | None, str]:
@@ -210,7 +237,7 @@ def login(con, username: str, password: str) -> tuple[str | None, str]:
         return None, "wrong username or password"
     con.execute("UPDATE users SET failed=0, locked_until=NULL WHERE id=?", (u["id"],))
     audit(con, dict(u), None, "login", f"user:{u['username']}")
-    return issue_token(con, u["id"], "session", hours=float(os.environ.get("BOOKS_SESSION_HOURS", 10))), ""
+    return _session(con, u["id"]), ""
 
 
 # ---- entities and accounts ----------------------------------------------------
@@ -513,7 +540,7 @@ def approve_entry(con, actor, entry_id, confirm, password=None) -> str:
     rules = approval_rules(con, e)
     if (confirm or "").strip() != rules["confirm_phrase"]:
         raise BooksError("the confirmation does not match: " + rules["confirm_phrase"])
-    if rules["password_required"]:
+    if rules["password_required"] or actor.get("locked"):
         confirm_password(con, actor, password, "this amount needs your password; it was missing or wrong")
     if con.execute("SELECT 1 FROM applications a JOIN documents p ON p.id=a.payment_id JOIN documents t"
                    " ON t.id=a.target_id JOIN entries te ON te.id=t.entry_id WHERE p.entry_id=?"
@@ -563,8 +590,10 @@ def void_entry(con, actor, entry_id) -> None:
     e = entry_row(con, entry_id)
     if e["status"] != "draft":
         raise BooksError("only a draft can be voided; reverse a posted entry instead", 409)
-    if actor["id"] != e["created_by"] and RANK[actor["role"]] < RANK["approver"]:
-        raise BooksError("you can void only your own drafts", 403)
+    if actor["id"] != e["created_by"]:
+        if RANK[actor["role"]] < RANK["approver"]:
+            raise BooksError("you can void only your own drafts", 403)
+        require(actor, "approver")  # someone else's draft: this asks for the password in the Hermes tab
     con.execute("DELETE FROM statement_matches WHERE line_id IN"
                 " (SELECT line_id FROM statement_matches WHERE entry_id=?)", (entry_id,))
     con.execute("UPDATE entries SET status='void' WHERE id=?", (entry_id,))
@@ -619,6 +648,8 @@ def get_entry(con, actor, entry_id) -> dict:
         "SELECT a.id,a.name,a.size,a.sha256,a.uploaded_by,a.uploaded_at,u.name AS uploaded_by_name FROM attachments a"
         " JOIN users u ON u.id=a.uploaded_by WHERE a.entry_id=? ORDER BY a.id", (entry_id,))]
     e["rules"] = approval_rules(con, e)
+    if actor.get("tab"):
+        e["rules"]["password_required"] = True
     e["approve_block"] = approve_block(con, actor, e)
     e["history"] = [dict(r) for r in con.execute(
         "SELECT at, username, action, detail FROM audit WHERE entity_id=? AND object=? ORDER BY id",

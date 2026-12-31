@@ -27,12 +27,22 @@ function screen(agent, server) {
   root.className = 'headless-books'
   let session = null
   let route = '#/dashboard'
-  const send = async (path, body) => {
-    const answer = await ctx.rest('/call', { method: 'POST', body: { path, body, session }, timeoutMs: 120000 })
-      .catch(() => { throw new Error('Hermes could not reach your books. If you were saving something, check whether it arrived before trying again.') })
-    if (answer.session) session = answer.session
-    if (path === '/logout' || (answer.status === 401 && path !== '/login')) session = null
-    return answer
+  let automatic = false
+  const post = (path, options) => ctx.rest(path, { method: 'POST', timeoutMs: 120000, ...options })
+    .catch(() => { throw new Error('Hermes could not reach your books. If you were saving something, check whether it arrived before trying again.') })
+  const send = async (path, body, password, retried) => {
+    const answer = await post('/call', { body: { path, body, password, session } })
+    if (answer.session) { session = answer.session; automatic = false }
+    if (path === '/logout') session = null
+    if (answer.status !== 401 || path === '/login') return answer
+    session = null
+    if (retried) return answer
+    // No sign-in screen when these books have one person; otherwise the answer stands and it is shown.
+    const own = await post('/tab-session')
+    if (!own.session) return answer
+    session = own.session
+    automatic = true
+    return send(path, body, password, true)
   }
   const go = next => { route = next; ui.routed() }
   const ui = booksUI(root, {
@@ -47,6 +57,7 @@ function screen(agent, server) {
       link.click()
       setTimeout(() => URL.revokeObjectURL(link.href), 60000)
     },
+    automatic: () => automatic,
     route: () => route,
     go,
     get: name => ctx.storage.get(name + ':' + agent, null),

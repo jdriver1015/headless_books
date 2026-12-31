@@ -15,7 +15,7 @@ const ROUTE = '/headless_books'
 /* The Headless Books screens. The web page (app.js) and the Hermes Desktop tab (desktop/tab.js) both use them.
    All text goes in through textContent, never innerHTML.
    root: the element to fill. host: how to reach the books from here, which is:
-     request(path, body) -> {status, data}, a POST when there is a body      download(path) saves a file
+     request(path, body, password) -> {status, data}, a POST when there is a body; automatic() if signed in unasked      download(path) saves a file
      route() and go(route), such as '#/journal'      get(name) and set(name, value) remember a choice
      server: the address agents connect to, if any      print: optional */
 'use strict';
@@ -49,8 +49,13 @@ function booksUI(root, host) {
     root.append(t);
     setTimeout(() => t.remove(), bad ? 7000 : 3500);
   }
-  async function api(path, body) {
-    const { status, data } = await host.request(path, body);
+  async function api(path, body, password) {
+    const { status, data } = await host.request(path, body, password);
+    if (data.need_password) {
+      const typed = await askPassword(data.detail);
+      if (typed) return api(path, body, typed);
+      throw new Error('Nothing was changed.');
+    }
     if (status === 401 && path !== '/login') { me = null; signedOut(); }
     if (status >= 400) throw Object.assign(new Error(typeof data.detail === 'string' ? data.detail : 'Request failed (' + status + ')'), { status });
     return data;
@@ -94,6 +99,18 @@ function booksUI(root, host) {
     scrim.append(h('div', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('h1', null, title), content, error, h('div', { class: 'actions' }, btn('Cancel', close, 'plain'), go_)));
     root.append(scrim);
     scrim.querySelector('input,select,textarea')?.focus();
+  }
+  /* Asked when the Hermes tab signed you in by itself and you do something only an approver or admin may. */
+  function askPassword(why) {
+    return new Promise((done) => {
+      const password = field('Your password', { type: 'password', autocomplete: 'current-password' });
+      const finish = (value) => { scrim.remove(); done(value); };
+      const scrim = h('div', { class: 'scrim' }, h('form', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Password', onsubmit: (e) => { e.preventDefault(); finish(password.input.value); } },
+        h('h1', null, 'Your password'), h('div', { class: 'note' }, why.charAt(0).toUpperCase() + why.slice(1) + '.'), password.node,
+        h('div', { class: 'actions' }, btn('Cancel', () => finish(null), 'plain'), h('button', { type: 'submit', class: 'btn' }, 'Continue'))));
+      root.append(scrim);
+      password.input.focus();
+    });
   }
   /* Small form in a side panel. fields: [name, label, props, options] */
   function form(title, fields, action, submit, extra) {
@@ -169,7 +186,7 @@ function booksUI(root, host) {
       h('div', { class: 'brand' }, h('span', { class: 'mark' }, 'HB'), 'Headless Books'),
       h('label', { class: 'company' }, 'Company', select),
       NAV.filter(([k]) => (k !== 'admin' || can('admin')) && (k !== 'import' || can('approver'))).map(([k, t]) => h('a', { href: '#/' + k, class: (page === k || (page === 'entry' && k === 'journal') || (page === 'statement' && k === 'banking')) ? 'active' : null }, t, k === 'approvals' ? badge : null)),
-      h('div', { class: 'who' }, me.user.name + ' (' + me.user.role + ')', h('br'), h('a', { href: '#', onclick: async (e) => { e.preventDefault(); await api('/logout', {}); me = null; showLogin(); } }, 'Sign out')));
+      h('div', { class: 'who' }, me.user.name + ' (' + me.user.role + ')', h('br'), !host.automatic?.() && h('a', { href: '#', onclick: async (e) => { e.preventDefault(); await api('/logout', {}); me = null; showLogin(); } }, 'Sign out')));
     main.append(h('div', { class: 'muted' }, 'Loading…'));
     view.replaceChildren(h('div', { class: 'shell' }, side, main));
     if (!company) { main.replaceChildren(head('No company yet', 'Add one under Admin.')); if (page !== 'admin') return; }
@@ -527,12 +544,22 @@ function screen(agent, server) {
   root.className = 'headless-books'
   let session = null
   let route = '#/dashboard'
-  const send = async (path, body) => {
-    const answer = await ctx.rest('/call', { method: 'POST', body: { path, body, session }, timeoutMs: 120000 })
-      .catch(() => { throw new Error('Hermes could not reach your books. If you were saving something, check whether it arrived before trying again.') })
-    if (answer.session) session = answer.session
-    if (path === '/logout' || (answer.status === 401 && path !== '/login')) session = null
-    return answer
+  let automatic = false
+  const post = (path, options) => ctx.rest(path, { method: 'POST', timeoutMs: 120000, ...options })
+    .catch(() => { throw new Error('Hermes could not reach your books. If you were saving something, check whether it arrived before trying again.') })
+  const send = async (path, body, password, retried) => {
+    const answer = await post('/call', { body: { path, body, password, session } })
+    if (answer.session) { session = answer.session; automatic = false }
+    if (path === '/logout') session = null
+    if (answer.status !== 401 || path === '/login') return answer
+    session = null
+    if (retried) return answer
+    // No sign-in screen when these books have one person; otherwise the answer stands and it is shown.
+    const own = await post('/tab-session')
+    if (!own.session) return answer
+    session = own.session
+    automatic = true
+    return send(path, body, password, true)
   }
   const go = next => { route = next; ui.routed() }
   const ui = booksUI(root, {
@@ -547,6 +574,7 @@ function screen(agent, server) {
       link.click()
       setTimeout(() => URL.revokeObjectURL(link.href), 60000)
     },
+    automatic: () => automatic,
     route: () => route,
     go,
     get: name => ctx.storage.get(name + ':' + agent, null),

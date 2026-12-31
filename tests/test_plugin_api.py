@@ -297,6 +297,44 @@ def test_the_desktop_tab_reaches_a_remote_server(server, tmp_path, monkeypatch):
     assert "https://" in call("/me", session=session)["data"]["detail"]
 
 
+def test_one_person_is_let_in_unasked_but_approvals_need_their_password(tmp_path, monkeypatch):
+    client, call = _tab(monkeypatch, tmp_path / "books.db")
+    assert client.post("/tab-session").json() == {}  # no books yet: the setup screen shows
+    set_up()
+    session = client.post("/tab-session").json()["session"]
+    me = call("/me", session=session)["data"]
+    assert me["user"]["username"] == "alex"
+    accounts = call("/e/main/accounts", session=session)["data"]
+    with db.session(True) as con:  # the agent drafts; the person approves
+        hermes = dict(con.execute("SELECT * FROM users WHERE username='hermes'").fetchone())
+        eid = core.create_entry(con, hermes, core.entity(con, "main"), me["today"], "agent entry", [
+            {"account": accounts[0]["number"], "debit": "10"}, {"account": accounts[-1]["number"], "credit": "10"}],
+            submit=True)
+    entry = call(f"/e/main/entries/{eid}", session=session)["data"]
+    assert entry["rules"]["password_required"] and not entry["approve_block"]
+    approve = f"/e/main/entries/{eid}/approve"
+    phrase = {"confirm": entry["rules"]["confirm_phrase"]}
+    assert call(approve, phrase, session)["status"] == 403
+    assert call(approve, {**phrase, "password": "wrong"}, session)["status"] == 403
+
+    # anything else that needs the approver or admin role asks, and takes the password
+    reject, why = f"/e/main/entries/{eid}/reject", {"reason": "no"}
+    for path, body in ((reject, why), ("/users", {"username": "eve", "role": "approver", "password": "x" * 12})):
+        assert call(path, body, session)["data"]["need_password"]
+    wrong = client.post("/call", json={"path": reject, "body": why, "session": session, "password": "nope"}).json()
+    assert wrong["status"] == 403 and wrong["data"]["need_password"]
+    assert client.post("/call", json={"path": reject, "body": why, "session": session,
+                                      "password": "test-only-password"}).json()["status"] == 200
+    with db.session(True) as con:
+        core.submit_entry(con, hermes, eid)
+    assert call(approve, {**phrase, "password": "test-only-password"}, session)["data"]["status"] == "posted"
+
+    # someone who typed their password to sign in is asked no more than before
+    typed = call("/login", {"username": "alex", "password": "test-only-password"})["session"]
+    assert call("/users", {"username": "zed", "name": "Zed", "role": "viewer", "password": "x" * 12}, typed)["status"] == 200
+    assert client.post("/tab-session").json() == {}  # two people now, so each signs in
+
+
 def test_the_desktop_tab_file_is_up_to_date():
     build = _load("desktop_build", ROOT / "desktop" / "build.py")
     assert (ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8") == build.build(), "run python desktop/build.py"

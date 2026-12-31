@@ -18,9 +18,11 @@ That also creates the agent user the tools sign in as, called `hermes`. In a ter
 
 - **Ask Hermes.** It gets `books_...` tools to read reports, draft and submit entries, invoices, bills and
   payments, and reconcile. There is no tool to approve, post, close or manage users.
-- **Work in Hermes Desktop.** The **Headless Books** tab has every screen, drawn in Hermes' own theme. It uses
-  the connection Hermes already has, so the only sign-in is the books' own, which is how the app knows that a
-  person approved. That sign-in lasts until you close Hermes, or 10 hours, and is not stored.
+- **Work in Hermes Desktop.** The **Headless Books** tab has every screen, drawn in Hermes' own theme, over the
+  connection Hermes already has. While one person uses the books there is no sign-in screen: the tab signs you
+  in, and asks for your password for anything that needs the approver or admin role, such as approving,
+  rejecting, closing a month or adding a user. With two or more people, each signs in. The password is how the
+  app knows a person, not the agent, approved. Anyone who can use your Hermes can read and draft in your books.
 - **Or in a browser.** In the Hermes web dashboard the tab starts the web app on your computer (port 8765, or
   `HEADLESS_BOOKS_PORT`) and links to it.
 

@@ -1,4 +1,5 @@
 """HTTP API and static web app. Sessions are cookies; every change needs the X-Books header."""
+import base64
 import contextlib
 import os
 from pathlib import Path
@@ -41,7 +42,8 @@ def create_app(setup_agent: str | None = None):
 
     @app.exception_handler(BooksError)
     async def books_error(_req, exc):
-        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+        extra = {"need_password": True} if getattr(exc, "need_password", False) else {}
+        return JSONResponse({"detail": str(exc), **extra}, status_code=exc.status)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -58,7 +60,18 @@ def create_app(setup_agent: str | None = None):
 
     def run(request: Request, fn, write=False):
         with db.session(write) as con:
-            return fn(con, core.principal(con, request.cookies.get(COOKIE), "session"))
+            user = core.principal(con, request.cookies.get(COOKIE), "session")
+            if user["tab"] and request.method != "GET":
+                sent = request.headers.get("x-books-password")
+                if sent:
+                    try:
+                        core.confirm_password(con, user, base64.b64decode(sent).decode(), "that password is wrong")
+                    except BooksError as exc:
+                        exc.need_password = True
+                        raise
+                else:
+                    user["locked"] = True
+            return fn(con, user)
 
     def scoped(request: Request, code: str, fn, write=False):
         return run(request, lambda con, user: fn(con, user, core.entity(con, code)), write)

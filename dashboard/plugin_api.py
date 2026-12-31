@@ -142,6 +142,20 @@ def _in_process():
     return _hosted_app
 
 
+@router.post("/tab-session")
+def tab_session():
+    """Lets the desktop tab in without a sign-in screen when one person uses these books (see core.tab_login).
+
+    Not offered for books on their own server, which keep their own sign-in.
+    """
+    if _books("remote").url() or not _has_users():
+        return {}
+    _in_process()
+    with _books("db").session(True) as con:
+        session = _books("core").tab_login(con)
+    return {"session": session} if session else {}
+
+
 @router.post("/call")
 async def call(body: dict = Body(...)):
     """One request from the desktop tab to the books' web API, which checks it like any other.
@@ -153,6 +167,8 @@ async def call(body: dict = Body(...)):
     if not re.fullmatch(r"/[\w/-]*(\?[^#\s]*)?", path, re.ASCII) or "//" in path.split("?")[0]:
         return {"status": 404, "data": {"detail": "not found"}}
     headers = {"X-Books": "1"}
+    if body.get("password"):
+        headers["X-Books-Password"] = base64.b64encode(str(body["password"]).encode()).decode()
     if re.fullmatch(r"[\w-]{1,200}", session, re.ASCII):
         headers["Cookie"] = "hb_session=" + session
     data = body.get("body")
