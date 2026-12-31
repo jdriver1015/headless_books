@@ -482,13 +482,13 @@ def unposted(con, ent):
 
 def audit_trail(con, ent, start, end):
     rows = []
-    for a in con.execute("SELECT * FROM audit WHERE (entity_id=? OR entity_id IS NULL) AND substr(at,1,10)"
+    for a in con.execute("SELECT * FROM audit WHERE (entity_id=? OR entity_id IS NULL) AND date(at,'localtime')"
                          " BETWEEN ? AND ? ORDER BY id DESC LIMIT 5000", (ent["id"], start, end)):
         detail = ", ".join(f"{k}={v}" for k, v in json.loads(a["detail"]).items() if k != "lines")
         rows.append(row(at=a["at"].replace("T", " ")[:19], user=a["username"], action=a["action"],
                         object=a["object"], detail=detail))
     v = core.verify_audit(con)
-    return dict(subtitle=f"{start} to {end} (times are UTC)", rows=rows,
+    return dict(subtitle=f"{start} to {end}, by local date (times are UTC)", rows=rows,
                 columns=[col("at", "When", "text"), col("user", "User", "text"), col("action", "Action", "text"),
                          col("object", "Object", "text"), col("detail", "Detail", "text")],
                 checks=[{"label": f"Audit chain intact across {v['count']} records", "ok": v["ok"]}])
